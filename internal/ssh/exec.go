@@ -1,13 +1,18 @@
 package ssh
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/danmartuszewski/hop/internal/config"
@@ -63,103 +68,53 @@ func ExecuteContext(parentCtx context.Context, connections []config.Connection, 
 	}
 
 	results := make([]ExecResult, len(connections))
-	resultChan := make(chan struct {
-		index  int
-		result ExecResult
-	}, len(connections))
+	if len(connections) == 0 {
+		return results
+	}
+	// Keep result connections independent of any later edits to the caller's slice.
+	connections = slices.Clone(connections)
+	ctx, cancel := context.WithCancelCause(parentCtx)
+	defer cancel(nil)
 
-	// Create context for timeout and cancellation
-	ctx, cancel := context.WithCancel(parentCtx)
-	defer cancel()
-
-	// Semaphore for limiting parallelism
-	sem := make(chan struct{}, parallel)
-
-	// WaitGroup for tracking completion
-	var wg sync.WaitGroup
-
-	// Track if we should stop due to fail-fast
-	var failFastTriggered bool
-	var failFastMu sync.Mutex
-
-	for i := range connections {
-		wg.Add(1)
-		go func(index int, conn config.Connection) {
-			defer wg.Done()
-
-			// Check fail-fast before acquiring semaphore
-			if opts.FailFast {
-				failFastMu.Lock()
-				triggered := failFastTriggered
-				failFastMu.Unlock()
-				if triggered {
-					resultChan <- struct {
-						index  int
-						result ExecResult
-					}{
-						index: index,
-						result: ExecResult{
-							Connection: &conn,
-							Error:      fmt.Errorf("skipped due to fail-fast"),
-							ExitCode:   -1,
-						},
-					}
-					return
-				}
-			}
-
-			// Acquire semaphore
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				resultChan <- struct {
-					index  int
-					result ExecResult
-				}{
-					index: index,
-					result: ExecResult{
-						Connection: &conn,
-						Error:      ctx.Err(),
-						ExitCode:   -1,
-					},
-				}
+	// Each worker owns a distinct result slot. Claim another host only after
+	// the previous command finishes, so queued hosts need no goroutines.
+	var next atomic.Int64
+	worker := func() {
+		for ctx.Err() == nil {
+			i := int(next.Add(1) - 1)
+			if i >= len(connections) {
 				return
 			}
-
-			result := executeOnHost(ctx, &conn, opts)
-
-			// Check if we should trigger fail-fast
-			if opts.FailFast && result.Error != nil {
-				failFastMu.Lock()
-				failFastTriggered = true
-				failFastMu.Unlock()
-				cancel()
+			results[i] = executeOnHost(ctx, &connections[i], opts)
+			if opts.FailFast && results[i].Error != nil {
+				cancel(errFailFast)
+				return
 			}
-
-			resultChan <- struct {
-				index  int
-				result ExecResult
-			}{
-				index:  index,
-				result: result,
-			}
-		}(i, connections[i])
+		}
 	}
-
-	// Close result channel when all goroutines are done
-	go func() {
-		wg.Wait()
-		close(resultChan)
-	}()
-
-	// Collect results
-	for r := range resultChan {
-		results[r.index] = r.result
+	var wg sync.WaitGroup
+	for range min(parallel, len(connections)) - 1 {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(worker)
 	}
+	worker()
+	wg.Wait()
 
+	// Cancellation leaves a contiguous suffix of unclaimed hosts.
+	if err := ctx.Err(); err != nil {
+		if context.Cause(ctx) == errFailFast {
+			err = errFailFast
+		}
+		for i := int(next.Load()); i < len(connections); i++ {
+			results[i] = ExecResult{Connection: &connections[i], Error: err, ExitCode: -1}
+		}
+	}
 	return results
 }
+
+var errFailFast = errors.New("skipped due to fail-fast")
 
 // executeOnHost runs the command on a single host.
 func executeOnHost(ctx context.Context, conn *config.Connection, opts *ExecOptions) ExecResult {
@@ -184,25 +139,22 @@ func executeOnHost(ctx context.Context, conn *config.Connection, opts *ExecOptio
 		Command: opts.Command,
 	})
 
-	// Create command with context
-	var execCtx context.Context
-	var execCancel context.CancelFunc
 	if opts.Timeout > 0 {
-		execCtx, execCancel = context.WithTimeout(ctx, opts.Timeout)
-	} else {
-		execCtx, execCancel = context.WithCancel(ctx)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
 	}
-	defer execCancel()
 
-	cmd := exec.CommandContext(execCtx, "ssh", args...)
+	cmd := exec.CommandContext(ctx, "ssh", args...)
 
 	stdout := captureBuffer{limit: opts.MaxOutputBytes}
 	stderr := captureBuffer{limit: opts.MaxOutputBytes}
 
 	if opts.Stream {
 		// In stream mode, we write to stdout/stderr with prefixes
-		cmd.Stdout = newPrefixWriter(fmt.Sprintf("[%s] ", conn.ID), os.Stdout)
-		cmd.Stderr = newPrefixWriter(fmt.Sprintf("[%s] ", conn.ID), os.Stderr)
+		prefix := "[" + conn.ID + "] "
+		cmd.Stdout = newPrefixWriter(prefix, os.Stdout)
+		cmd.Stderr = newPrefixWriter(prefix, os.Stderr)
 	} else {
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -232,7 +184,7 @@ func executeOnHost(ctx context.Context, conn *config.Connection, opts *ExecOptio
 
 // captureBuffer retains a bounded prefix while accepting the entire stream.
 type captureBuffer struct {
-	buf       bytes.Buffer
+	buf       strings.Builder
 	limit     int
 	truncated bool
 }
@@ -254,7 +206,7 @@ func (b *captureBuffer) String() string {
 // prefixWriter adds a prefix to each line written.
 type prefixWriter struct {
 	prefix      string
-	writer      io.Writer
+	writer      *bufio.Writer
 	mu          sync.Mutex
 	atLineStart bool
 }
@@ -262,7 +214,7 @@ type prefixWriter struct {
 func newPrefixWriter(prefix string, writer io.Writer) *prefixWriter {
 	return &prefixWriter{
 		prefix:      prefix,
-		writer:      writer,
+		writer:      bufio.NewWriter(writer),
 		atLineStart: true,
 	}
 }
@@ -271,66 +223,54 @@ func (pw *prefixWriter) Write(p []byte) (n int, err error) {
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
 
-	originalLen := len(p)
-
 	for len(p) > 0 {
+		end := bytes.IndexByte(p, '\n')
+		size := end + 1
+		if end < 0 {
+			size = len(p)
+		}
 		if pw.atLineStart {
-			_, err = pw.writer.Write([]byte(pw.prefix))
-			if err != nil {
-				return originalLen - len(p), err
+			// Don't split a prefixed line across batches when multiple hosts
+			// are writing to the same terminal.
+			if size+len(pw.prefix) > pw.writer.Available() {
+				if err := pw.writer.Flush(); err != nil {
+					return n, err
+				}
 			}
-			pw.atLineStart = false
+			if _, err := pw.writer.WriteString(pw.prefix); err != nil {
+				return n, err
+			}
 		}
-
-		// Find the next newline
-		idx := bytes.IndexByte(p, '\n')
-		if idx == -1 {
-			// No newline, write the rest
-			_, err = pw.writer.Write(p)
-			return originalLen, err
-		}
-
-		// Write up to and including the newline
-		_, err = pw.writer.Write(p[:idx+1])
+		pw.atLineStart = end >= 0
+		written, err := pw.writer.Write(p[:size])
+		n += written
 		if err != nil {
-			return originalLen - len(p), err
+			return n, err
 		}
-		p = p[idx+1:]
-		pw.atLineStart = true
+		p = p[size:]
 	}
-
-	return originalLen, nil
+	// Batch small writes within a chunk, but never wait for the next chunk.
+	return n, pw.writer.Flush()
 }
 
-// FormatGroupedOutput formats results in grouped mode.
-func FormatGroupedOutput(results []ExecResult) string {
-	var buf bytes.Buffer
-
+// WriteGroupedOutput prints captured streams in target order without building
+// another copy of the complete output in memory.
+func WriteGroupedOutput(out io.Writer, results []ExecResult) error {
+	buf := bufio.NewWriter(out)
 	for i, result := range results {
 		if i > 0 {
-			buf.WriteString("\n")
+			buf.WriteByte('\n')
 		}
-		fmt.Fprintf(&buf, "═══ %s ═══\n", result.Connection.ID)
-
+		buf.WriteString("═══ ")
+		buf.WriteString(result.Connection.ID)
+		buf.WriteString(" ═══\n")
+		buf.WriteString(result.Stdout)
+		buf.WriteString(result.Stderr)
 		if result.Error != nil {
-			if result.Stdout != "" {
-				buf.WriteString(result.Stdout)
-			}
-			if result.Stderr != "" {
-				buf.WriteString(result.Stderr)
-			}
-			fmt.Fprintf(&buf, "Error: %v (exit code: %d)\n", result.Error, result.ExitCode)
-		} else {
-			if result.Stdout != "" {
-				buf.WriteString(result.Stdout)
-			}
-			if result.Stderr != "" {
-				buf.WriteString(result.Stderr)
-			}
+			fmt.Fprintf(buf, "Error: %v (exit code: %d)\n", result.Error, result.ExitCode)
 		}
 	}
-
-	return buf.String()
+	return buf.Flush()
 }
 
 // HasErrors returns true if any result has an error.

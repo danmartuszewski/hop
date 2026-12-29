@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/danmartuszewski/hop/internal/config"
@@ -18,7 +19,7 @@ type ConnectOptions struct {
 }
 
 func BuildCommand(conn *config.Connection, opts *ConnectOptions) []string {
-	args := []string{}
+	args := make([]string, 0, 4+2*len(conn.Options))
 
 	remoteCmd, autoDir := resolveRemoteCommand(conn, opts)
 
@@ -28,7 +29,7 @@ func BuildCommand(conn *config.Connection, opts *ConnectOptions) []string {
 	}
 
 	if conn.Port != 0 && conn.Port != 22 {
-		args = append(args, "-p", fmt.Sprintf("%d", conn.Port))
+		args = append(args, "-p", strconv.Itoa(conn.Port))
 	}
 
 	if conn.IdentityFile != "" {
@@ -45,7 +46,7 @@ func BuildCommand(conn *config.Connection, opts *ConnectOptions) []string {
 	}
 
 	for key, value := range conn.Options {
-		args = append(args, "-o", fmt.Sprintf("%s=%s", key, value))
+		args = append(args, "-o", key+"="+value)
 	}
 
 	if opts != nil {
@@ -82,7 +83,7 @@ func BuildMoshCommand(conn *config.Connection, opts *ConnectOptions) (string, []
 	sshParts = append(sshParts, "ssh")
 
 	if conn.Port != 0 && conn.Port != 22 {
-		sshParts = append(sshParts, "-p", fmt.Sprintf("%d", conn.Port))
+		sshParts = append(sshParts, "-p", strconv.Itoa(conn.Port))
 	}
 
 	if conn.IdentityFile != "" {
@@ -106,13 +107,13 @@ func BuildMoshCommand(conn *config.Connection, opts *ConnectOptions) (string, []
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			sshParts = append(sshParts, "-o", fmt.Sprintf("%s=%s", key, conn.Options[key]))
+			sshParts = append(sshParts, "-o", key+"="+conn.Options[key])
 		}
 	}
 
 	// Only add --ssh if we have non-default SSH options
 	if len(sshParts) > 1 {
-		moshArgs = append(moshArgs, fmt.Sprintf("--ssh=%s", strings.Join(sshParts, " ")))
+		moshArgs = append(moshArgs, "--ssh="+strings.Join(sshParts, " "))
 	}
 
 	// Extra args go to mosh
@@ -149,24 +150,27 @@ func BuildMoshCommand(conn *config.Connection, opts *ConnectOptions) (string, []
 }
 
 func BuildCommandString(conn *config.Connection, opts *ConnectOptions) string {
-	if conn.Mosh() {
-		return buildMoshCommandString(conn, opts)
-	}
-	args := BuildCommand(conn, opts)
-	quotedArgs := make([]string, len(args))
+	binary, args := commandArgs(conn, opts)
+	size := len(binary)
 	for i, arg := range args {
-		quotedArgs[i] = posixQuote(arg)
+		args[i] = posixQuote(arg)
+		size += 1 + len(args[i])
 	}
-	return "ssh " + strings.Join(quotedArgs, " ")
+	var cmd strings.Builder
+	cmd.Grow(size)
+	cmd.WriteString(binary)
+	for _, arg := range args {
+		cmd.WriteByte(' ')
+		cmd.WriteString(arg)
+	}
+	return cmd.String()
 }
 
-func buildMoshCommandString(conn *config.Connection, opts *ConnectOptions) string {
-	binary, args := BuildMoshCommand(conn, opts)
-	quotedArgs := make([]string, len(args))
-	for i, arg := range args {
-		quotedArgs[i] = posixQuote(arg)
+func commandArgs(conn *config.Connection, opts *ConnectOptions) (string, []string) {
+	if conn.Mosh() {
+		return BuildMoshCommand(conn, opts)
 	}
-	return binary + " " + strings.Join(quotedArgs, " ")
+	return "ssh", BuildCommand(conn, opts)
 }
 
 func Connect(conn *config.Connection, opts *ConnectOptions) error {
@@ -182,15 +186,7 @@ func Connect(conn *config.Connection, opts *ConnectOptions) error {
 		return nil
 	}
 
-	var binary string
-	var args []string
-	if conn.Mosh() {
-		binary, args = BuildMoshCommand(conn, opts)
-	} else {
-		binary = "ssh"
-		args = BuildCommand(conn, opts)
-	}
-
+	binary, args := commandArgs(conn, opts)
 	cmd := exec.Command(binary, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout

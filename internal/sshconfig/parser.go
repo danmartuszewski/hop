@@ -59,7 +59,7 @@ func parseFile(path string, visited map[string]bool) ([]ParsedHost, error) {
 	defer file.Close()
 
 	var hosts []ParsedHost
-	var current *ParsedHost
+	var current ParsedHost
 	baseDir := filepath.Dir(path)
 
 	scanner := bufio.NewScanner(file)
@@ -100,19 +100,16 @@ func parseFile(path string, visited map[string]bool) ([]ParsedHost, error) {
 		// Handle Host directive
 		if keyword == "host" {
 			// Save previous host if exists
-			if current != nil && !isWildcard(current.Alias) {
-				hosts = append(hosts, *current)
+			if current.Alias != "" && !isWildcard(current.Alias) {
+				hosts = append(hosts, current)
 			}
 
-			current = &ParsedHost{
-				Alias:   argument,
-				Options: make(map[string]string),
-			}
+			current = ParsedHost{Alias: argument}
 			continue
 		}
 
 		// Skip if we're not in a Host block
-		if current == nil {
+		if current.Alias == "" {
 			continue
 		}
 
@@ -133,14 +130,16 @@ func parseFile(path string, visited map[string]bool) ([]ParsedHost, error) {
 		case "forwardagent":
 			current.ForwardAgent = strings.ToLower(argument) == "yes"
 		default:
-			// Store other options
+			if current.Options == nil {
+				current.Options = make(map[string]string)
+			}
 			current.Options[keyword] = argument
 		}
 	}
 
 	// Don't forget the last host
-	if current != nil && !isWildcard(current.Alias) {
-		hosts = append(hosts, *current)
+	if current.Alias != "" && !isWildcard(current.Alias) {
+		hosts = append(hosts, current)
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -213,7 +212,7 @@ func (h *ParsedHost) ToConnection() config.Connection {
 
 	// Copy relevant options
 	if len(h.Options) > 0 {
-		conn.Options = make(map[string]string)
+		conn.Options = make(map[string]string, len(h.Options))
 		for k, v := range h.Options {
 			conn.Options[k] = v
 		}
@@ -225,8 +224,8 @@ func (h *ParsedHost) ToConnection() config.Connection {
 // ToConnections converts a slice of ParsedHosts to hop Connections
 func ToConnections(hosts []ParsedHost) []config.Connection {
 	connections := make([]config.Connection, 0, len(hosts))
-	for _, host := range hosts {
-		connections = append(connections, host.ToConnection())
+	for i := range hosts {
+		connections = append(connections, hosts[i].ToConnection())
 	}
 	return connections
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/danmartuszewski/hop/internal/config"
@@ -57,9 +58,9 @@ func runImport(cmd *cobra.Command, args []string) error {
 	}
 
 	// Build a set of existing IDs
-	existingIDs := make(map[string]bool)
-	for _, conn := range cfg.Connections {
-		existingIDs[conn.ID] = true
+	existingIDs := make(map[string]bool, len(cfg.Connections)+len(hosts))
+	for i := range cfg.Connections {
+		existingIDs[cfg.Connections[i].ID] = true
 	}
 
 	// Convert to connections and handle conflicts
@@ -69,16 +70,17 @@ func runImport(cmd *cobra.Command, args []string) error {
 		renamed    bool
 	}
 
-	var imports []importItem
-	for _, host := range hosts {
-		conn := host.ToConnection()
+	imports := make([]importItem, 0, len(hosts))
+	out := bufio.NewWriter(os.Stdout)
+	for i := range hosts {
+		conn := hosts[i].ToConnection()
 		originalID := conn.ID
 
 		// Skip entries whose host/user/proxy-jump could be interpreted as an ssh
 		// option — an SSH config (or an Include'd file) is an untrusted source and
 		// such a value would enable local command execution (CWE-88).
 		if err := conn.CheckSafety(); err != nil {
-			fmt.Printf("  Skipping %q: %v\n", originalID, err)
+			fmt.Fprintf(out, "  Skipping %q: %v\n", originalID, err)
 			continue
 		}
 
@@ -98,31 +100,36 @@ func runImport(cmd *cobra.Command, args []string) error {
 	}
 
 	// Display preview
-	fmt.Printf("Found %d connection(s) to import:\n\n", len(imports))
+	fmt.Fprintf(out, "Found %d connection(s) to import:\n\n", len(imports))
 
-	for _, item := range imports {
-		conn := item.connection
+	for i := range imports {
+		item := &imports[i]
+		conn := &item.connection
 		if item.renamed {
-			fmt.Printf("  %s -> %s (renamed, original ID exists)\n", item.original, conn.ID)
+			fmt.Fprintf(out, "  %s -> %s (renamed, original ID exists)\n", item.original, conn.ID)
 		} else {
-			fmt.Printf("  %s\n", conn.ID)
+			fmt.Fprintf(out, "  %s\n", conn.ID)
 		}
-		fmt.Printf("    Host: %s", conn.Host)
+		fmt.Fprintf(out, "    Host: %s", conn.Host)
 		if conn.User != "" {
-			fmt.Printf(", User: %s", conn.User)
+			fmt.Fprintf(out, ", User: %s", conn.User)
 		}
 		if conn.Port != 0 && conn.Port != 22 {
-			fmt.Printf(", Port: %d", conn.Port)
+			fmt.Fprintf(out, ", Port: %d", conn.Port)
 		}
 		if conn.ProxyJump != "" {
-			fmt.Printf(", ProxyJump: %s", conn.ProxyJump)
+			fmt.Fprintf(out, ", ProxyJump: %s", conn.ProxyJump)
 		}
 		if conn.ForwardAgent {
-			fmt.Printf(", ForwardAgent: yes")
+			fmt.Fprintf(out, ", ForwardAgent: yes")
 		}
-		fmt.Println()
+		fmt.Fprintln(out)
 	}
-	fmt.Println()
+	fmt.Fprintln(out)
+
+	if err := out.Flush(); err != nil {
+		return err
+	}
 
 	if importDryRun {
 		fmt.Println("(dry-run: no changes made)")
@@ -145,8 +152,9 @@ func runImport(cmd *cobra.Command, args []string) error {
 	}
 
 	// Add connections
-	for _, item := range imports {
-		cfg.AddConnection(item.connection)
+	cfg.Connections = slices.Grow(cfg.Connections, len(imports))
+	for i := range imports {
+		cfg.AddConnection(imports[i].connection)
 	}
 
 	// Save config

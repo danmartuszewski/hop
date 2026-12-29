@@ -2,6 +2,8 @@ package export
 
 import (
 	"bytes"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -88,5 +90,18 @@ func TestWriteYAMLRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(out, "- web") {
 		t.Error("expected output to contain tags")
+	}
+}
+
+func BenchmarkWriteYAML(b *testing.B) {
+	connections := make([]config.Connection, 1000)
+	for i := range connections {
+		connections[i] = config.Connection{ID: fmt.Sprintf("web-%d", i), Host: "host.example.com", User: "deploy", Port: 22, Tags: []string{"web", "prod"}}
+	}
+	cfg := BuildExportConfig(connections)
+	for b.Loop() {
+		if err := WriteYAML(io.Discard, cfg); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

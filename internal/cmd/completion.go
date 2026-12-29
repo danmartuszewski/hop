@@ -79,9 +79,9 @@ func getConnectionCompletions(toComplete string) ([]string, cobra.ShellCompDirec
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
 
-	var completions []string
-	for _, conn := range cfg.Connections {
-		completions = append(completions, conn.ID)
+	completions := make([]string, len(cfg.Connections))
+	for i := range cfg.Connections {
+		completions[i] = cfg.Connections[i].ID
 	}
 	return completions, cobra.ShellCompDirectiveNoFileComp
 }

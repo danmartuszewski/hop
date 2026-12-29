@@ -3,8 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strings"
-	"text/tabwriter"
 
 	"github.com/danmartuszewski/hop/internal/fuzzy"
 	"github.com/danmartuszewski/hop/internal/resolve"
@@ -80,15 +78,5 @@ func runResolve(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "\n")
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(w, "ID\tHOST\tPORT\tTAGS\n")
-	for _, conn := range connections {
-		host := conn.Host
-		if user := conn.EffectiveUser(); user != "" {
-			host = user + "@" + conn.Host
-		}
-		tags := strings.Join(conn.Tags, ", ")
-		fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", conn.ID, host, conn.Port, tags)
-	}
-	return w.Flush()
+	return writeConnectionTable(os.Stdout, connections, false)
 }
