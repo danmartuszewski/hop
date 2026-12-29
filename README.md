@@ -131,6 +131,7 @@ defaults:
   user: admin
   port: 22
   # use_mosh: true             # Uncomment to use mosh for all connections
+  # health_check: false        # Uncomment to skip dashboard TCP checks
 
 connections:
   - id: prod-web
@@ -173,6 +174,10 @@ groups:
 ```
 
 > **Security note:** `forward_agent: true` exposes your SSH keys to anyone with root access on the remote server. Only enable this for servers you fully trust. Consider using `proxy_jump` instead when you just need to reach internal hosts through a bastion.
+
+### Dashboard health checks
+
+The dashboard checks each distinct host and port once per refresh, starting with visible connections. Each refresh runs up to 64 checks at a time. If many hosts are offline, later rows may stay pending while earlier checks time out. Press `R` to refresh or set `defaults.health_check` to `false` to disable checks.
 
 ### Mosh Support
 
@@ -548,6 +553,8 @@ hop mcp --print-client-config --allow-exec     # with remote exec enabled
 
 ### Tools
 
+The MCP server reads the relevant config or history file on each request. It reuses the parsed data in memory when the file contents are unchanged. Edits take effect on the next request.
+
 By default, only read-only tools are exposed:
 
 | Tool | Description |
@@ -618,6 +625,7 @@ hop completion fish > ~/.config/fish/completions/hop.fish
 make build          # Build binary to ./bin/hop
 make test           # Run tests
 make test-race      # Run tests with race detection (also used in CI)
+make bench          # Run Go benchmarks and report memory allocations
 make vuln           # Scan for reachable Go vulnerabilities
 make test-docker    # Run tests in Docker (isolated)
 make install        # Install to $GOPATH/bin
