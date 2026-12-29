@@ -18,14 +18,15 @@ import (
 // configLoader provides config access to tool handlers.
 type configLoader struct {
 	cfgPath string
+	cache   config.ReadCache
 }
 
 func (cl *configLoader) load() (*config.Config, error) {
-	return config.Load(cl.cfgPath)
+	return cl.cache.Load(cl.cfgPath)
 }
 
 // toConnectionInfo converts a config.Connection to a ConnectionInfo, omitting IdentityFile.
-func toConnectionInfo(c config.Connection) ConnectionInfo {
+func toConnectionInfo(c *config.Connection) ConnectionInfo {
 	return ConnectionInfo{
 		ID:           c.ID,
 		Host:         c.Host,
@@ -69,34 +70,23 @@ func (cl *configLoader) handleListConnections(_ context.Context, _ *mcp.CallTool
 		return errorResult(fmt.Sprintf("failed to load config: %v", err))
 	}
 
-	connections := cfg.Connections
-
-	// Apply filters
-	if input.Project != "" {
-		var filtered []config.Connection
-		for _, c := range connections {
-			if strings.EqualFold(c.Project, input.Project) {
-				filtered = append(filtered, c)
-			}
+	capacity := 0
+	if input.Project == "" && input.Env == "" && input.Tag == "" {
+		capacity = len(cfg.Connections)
+	}
+	infos := make([]ConnectionInfo, 0, capacity)
+	for i := range cfg.Connections {
+		c := &cfg.Connections[i]
+		if input.Project != "" && !strings.EqualFold(c.Project, input.Project) {
+			continue
 		}
-		connections = filtered
-	}
-	if input.Env != "" {
-		var filtered []config.Connection
-		for _, c := range connections {
-			if strings.EqualFold(c.Env, input.Env) {
-				filtered = append(filtered, c)
-			}
+		if input.Env != "" && !strings.EqualFold(c.Env, input.Env) {
+			continue
 		}
-		connections = filtered
-	}
-	if input.Tag != "" {
-		connections = fuzzy.MatchByTag(input.Tag, connections)
-	}
-
-	infos := make([]ConnectionInfo, len(connections))
-	for i, c := range connections {
-		infos[i] = toConnectionInfo(c)
+		if input.Tag != "" && !fuzzy.HasTag(c, input.Tag) {
+			continue
+		}
+		infos = append(infos, toConnectionInfo(c))
 	}
 	return jsonTextResult(infos)
 }
@@ -120,7 +110,7 @@ func (cl *configLoader) handleSearchConnections(_ context.Context, _ *mcp.CallTo
 	results := make([]searchResult, len(matches))
 	for i, m := range matches {
 		results[i] = searchResult{
-			ConnectionInfo: toConnectionInfo(*m.Connection),
+			ConnectionInfo: toConnectionInfo(m.Connection),
 			Score:          m.Score,
 		}
 	}
@@ -138,7 +128,7 @@ func (cl *configLoader) handleGetConnection(_ context.Context, _ *mcp.CallToolRe
 		return errorResult(fmt.Sprintf("Connection '%s' not found.", input.ID))
 	}
 
-	return jsonTextResult(toConnectionInfo(*conn))
+	return jsonTextResult(toConnectionInfo(conn))
 }
 
 func (cl *configLoader) handleResolveTarget(_ context.Context, _ *mcp.CallToolRequest, input ResolveTargetInput) (*mcp.CallToolResult, any, error) {
@@ -163,8 +153,8 @@ func (cl *configLoader) handleResolveTarget(_ context.Context, _ *mcp.CallToolRe
 	}
 
 	infos := make([]ConnectionInfo, len(connections))
-	for i, c := range connections {
-		infos[i] = toConnectionInfo(c)
+	for i := range connections {
+		infos[i] = toConnectionInfo(&connections[i])
 	}
 
 	return jsonTextResult(resolveOutput{
@@ -192,7 +182,7 @@ func (cl *configLoader) handleListGroups(_ context.Context, _ *mcp.CallToolReque
 }
 
 func (cl *configLoader) handleGetHistory(_ context.Context, _ *mcp.CallToolRequest, input GetHistoryInput) (*mcp.CallToolResult, any, error) {
-	history, err := config.LoadHistory()
+	history, err := cl.cache.LoadHistory()
 	if err != nil {
 		return errorResult(fmt.Sprintf("failed to load history: %v", err))
 	}
@@ -202,30 +192,10 @@ func (cl *configLoader) handleGetHistory(_ context.Context, _ *mcp.CallToolReque
 		limit = 10
 	}
 
-	type historyItem struct {
-		ID       string    `json:"id"`
-		LastUsed time.Time `json:"last_used"`
-		UseCount int       `json:"use_count"`
+	if input.SortBy == "frequent" {
+		return jsonTextResult(history.FrequentEntries(limit))
 	}
-
-	var ids []string
-	switch input.SortBy {
-	case "frequent":
-		ids = history.GetMostUsed(limit)
-	default:
-		ids = history.GetRecent(limit)
-	}
-
-	items := make([]historyItem, 0, len(ids))
-	for _, id := range ids {
-		lastUsed, _ := history.GetLastUsed(id)
-		items = append(items, historyItem{
-			ID:       id,
-			LastUsed: lastUsed,
-			UseCount: history.GetUseCount(id),
-		})
-	}
-	return jsonTextResult(items)
+	return jsonTextResult(history.RecentEntries(limit))
 }
 
 func (cl *configLoader) handleBuildSSHCommand(_ context.Context, _ *mcp.CallToolRequest, input BuildSSHCommandInput) (*mcp.CallToolResult, any, error) {
@@ -371,7 +341,8 @@ func (cl *configLoader) handleConfigResource(_ context.Context, req *mcp.ReadRes
 
 	projects := map[string]bool{}
 	envs := map[string]bool{}
-	for _, c := range cfg.Connections {
+	for i := range cfg.Connections {
+		c := &cfg.Connections[i]
 		if c.Project != "" {
 			projects[c.Project] = true
 		}
@@ -421,8 +392,8 @@ func (cl *configLoader) handleConnectionsResource(_ context.Context, req *mcp.Re
 	}
 
 	infos := make([]ConnectionInfo, len(cfg.Connections))
-	for i, c := range cfg.Connections {
-		infos[i] = toConnectionInfo(c)
+	for i := range cfg.Connections {
+		infos[i] = toConnectionInfo(&cfg.Connections[i])
 	}
 
 	data, _ := json.MarshalIndent(infos, "", "  ")
@@ -454,7 +425,7 @@ func (cl *configLoader) handleConnectionResource(_ context.Context, req *mcp.Rea
 		return nil, fmt.Errorf("connection '%s' not found", id)
 	}
 
-	data, _ := json.MarshalIndent(toConnectionInfo(*conn), "", "  ")
+	data, _ := json.MarshalIndent(toConnectionInfo(conn), "", "  ")
 
 	return &mcp.ReadResourceResult{
 		Contents: []*mcp.ResourceContents{{

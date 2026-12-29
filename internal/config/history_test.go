@@ -1,8 +1,11 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -171,5 +174,28 @@ func TestHistory_SaveCreatesDirectory(t *testing.T) {
 	// Verify file exists
 	if _, err := os.Stat(historyPath); os.IsNotExist(err) {
 		t.Error("expected history file to exist")
+	}
+}
+
+func TestHistoryRankingLimitsAndTies(t *testing.T) {
+	h := &History{}
+	for i := range 80 {
+		h.Entries = append(h.Entries, HistoryEntry{ID: strconv.Itoa(i), UseCount: i % 7, LastUsed: time.Unix(int64((i*3)%17), 0)})
+	}
+	original := slices.Clone(h.Entries)
+	for _, rank := range []func(int) []HistoryEntry{h.RecentEntries, h.FrequentEntries} {
+		all := rank(math.MaxInt)
+		if len(all) != len(original) {
+			t.Fatalf("got %d entries, want %d", len(all), len(original))
+		}
+		for _, limit := range []int{0, 1, 10, 32, 33, 79} {
+			if got := rank(limit); !slices.Equal(got, all[:limit]) {
+				t.Errorf("different ordering for limit %d: %v", limit, got)
+			}
+		}
+		all[0].ID = "changed"
+		if !slices.Equal(h.Entries, original) {
+			t.Fatal("ranking modified the source history")
+		}
 	}
 }
