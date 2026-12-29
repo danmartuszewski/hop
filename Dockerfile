@@ -1,4 +1,4 @@
-FROM golang:1.27.2-alpine3.24 AS builder
+FROM golang:1.27.5-alpine3.24 AS builder
 
 WORKDIR /app
 COPY go.mod go.sum ./
