@@ -17,27 +17,22 @@ type ExportItem struct {
 
 // ExportModel handles the export modal
 type ExportModel struct {
-	items     []ExportItem
-	cursor    int
-	width     int
-	height    int
-	cancelled bool
-	confirmed bool
-	scrollTop int
+	items         []ExportItem
+	cursor        int
+	width         int
+	height        int
+	cancelled     bool
+	confirmed     bool
+	scrollTop     int
+	selectedCount int
 	// Path input
-	pathInput  textinput.Model
-	focusPath  bool
+	pathInput textinput.Model
+	focusPath bool
 }
 
 // NewExportModel creates a new export model pre-populated with connections.
 // All items start selected.
 func NewExportModel(connections []config.Connection, width, height int) ExportModel {
-	pi := textinput.New()
-	pi.Placeholder = "export.yaml"
-	pi.CharLimit = 200
-	pi.Width = 40
-	pi.SetValue("export.yaml")
-
 	items := make([]ExportItem, len(connections))
 	for i, conn := range connections {
 		items[i] = ExportItem{
@@ -46,11 +41,22 @@ func NewExportModel(connections []config.Connection, width, height int) ExportMo
 		}
 	}
 
+	return newExportModel(items, width, height)
+}
+
+func newExportModel(items []ExportItem, width, height int) ExportModel {
+	pi := textinput.New()
+	pi.Placeholder = "export.yaml"
+	pi.CharLimit = 200
+	pi.Width = 40
+	pi.SetValue("export.yaml")
+
 	return ExportModel{
-		items:     items,
-		width:     width,
-		height:    height,
-		pathInput: pi,
+		items:         items,
+		selectedCount: len(items),
+		width:         width,
+		height:        height,
+		pathInput:     pi,
 	}
 }
 
@@ -107,14 +113,21 @@ func (m ExportModel) Update(msg tea.Msg) (ExportModel, tea.Cmd) {
 		case " ", "x":
 			if m.cursor < len(m.items) {
 				m.items[m.cursor].Selected = !m.items[m.cursor].Selected
+				if m.items[m.cursor].Selected {
+					m.selectedCount++
+				} else {
+					m.selectedCount--
+				}
 			}
 
 		case "a":
+			m.selectedCount = len(m.items)
 			for i := range m.items {
 				m.items[i].Selected = true
 			}
 
 		case "n":
+			m.selectedCount = 0
 			for i := range m.items {
 				m.items[i].Selected = false
 			}
@@ -164,15 +177,7 @@ func (m ExportModel) View() string {
 		return b.String()
 	}
 
-	// Count selected
-	selectedCount := 0
-	for _, item := range m.items {
-		if item.Selected {
-			selectedCount++
-		}
-	}
-
-	b.WriteString(helpDescStyle.Render(fmt.Sprintf("Select connections to export (%d/%d selected):", selectedCount, len(m.items))))
+	b.WriteString(helpDescStyle.Render(fmt.Sprintf("Select connections to export (%d/%d selected):", m.selectedCount, len(m.items))))
 	b.WriteString("\n\n")
 
 	// Display items with scrolling
@@ -285,10 +290,10 @@ func (m ExportModel) Confirmed() bool {
 
 // SelectedConnections returns the connections that were selected for export
 func (m ExportModel) SelectedConnections() []config.Connection {
-	var selected []config.Connection
-	for _, item := range m.items {
-		if item.Selected {
-			selected = append(selected, item.Connection)
+	selected := make([]config.Connection, 0, m.selectedCount)
+	for i := range m.items {
+		if m.items[i].Selected {
+			selected = append(selected, m.items[i].Connection)
 		}
 	}
 	return selected

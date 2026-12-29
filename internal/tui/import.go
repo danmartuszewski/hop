@@ -19,15 +19,16 @@ type ImportItem struct {
 
 // ImportModel handles the SSH config import modal
 type ImportModel struct {
-	items      []ImportItem
-	cursor     int
-	width      int
-	height     int
-	cancelled  bool
-	confirmed  bool
-	err        error
-	scrollTop  int
-	configPath string
+	items         []ImportItem
+	cursor        int
+	width         int
+	height        int
+	cancelled     bool
+	confirmed     bool
+	err           error
+	scrollTop     int
+	selectedCount int
+	configPath    string
 }
 
 // NewImportModel creates a new import model by parsing SSH config
@@ -38,12 +39,12 @@ func NewImportModel(existingIDs map[string]bool, sshConfigPath string, hopConfig
 	}
 
 	// Make a copy of existingIDs to track as we process
-	usedIDs := make(map[string]bool)
+	usedIDs := make(map[string]bool, len(existingIDs)+len(hosts))
 	for k, v := range existingIDs {
 		usedIDs[k] = v
 	}
 
-	var items []ImportItem
+	items := make([]ImportItem, 0, len(hosts))
 	for _, host := range hosts {
 		conn := host.ToConnection()
 		originalID := conn.ID
@@ -65,10 +66,11 @@ func NewImportModel(existingIDs map[string]bool, sshConfigPath string, hopConfig
 	}
 
 	return ImportModel{
-		items:      items,
-		configPath: hopConfigPath,
-		width:      width,
-		height:     height,
+		items:         items,
+		selectedCount: len(items),
+		configPath:    hopConfigPath,
+		width:         width,
+		height:        height,
 	}
 }
 
@@ -108,16 +110,23 @@ func (m ImportModel) Update(msg tea.Msg) (ImportModel, tea.Cmd) {
 			// Toggle selection
 			if m.cursor < len(m.items) {
 				m.items[m.cursor].Selected = !m.items[m.cursor].Selected
+				if m.items[m.cursor].Selected {
+					m.selectedCount++
+				} else {
+					m.selectedCount--
+				}
 			}
 
 		case "a":
 			// Select all
+			m.selectedCount = len(m.items)
 			for i := range m.items {
 				m.items[i].Selected = true
 			}
 
 		case "n":
 			// Deselect all
+			m.selectedCount = 0
 			for i := range m.items {
 				m.items[i].Selected = false
 			}
@@ -171,15 +180,7 @@ func (m ImportModel) View() string {
 		return b.String()
 	}
 
-	// Count selected
-	selectedCount := 0
-	for _, item := range m.items {
-		if item.Selected {
-			selectedCount++
-		}
-	}
-
-	b.WriteString(helpDescStyle.Render(fmt.Sprintf("Select connections to import (%d/%d selected):", selectedCount, len(m.items))))
+	b.WriteString(helpDescStyle.Render(fmt.Sprintf("Select connections to import (%d/%d selected):", m.selectedCount, len(m.items))))
 	b.WriteString("\n\n")
 
 	// Display items with scrolling
@@ -286,10 +287,10 @@ func (m ImportModel) Confirmed() bool {
 
 // SelectedConnections returns the connections that were selected for import
 func (m ImportModel) SelectedConnections() []config.Connection {
-	var selected []config.Connection
-	for _, item := range m.items {
-		if item.Selected {
-			selected = append(selected, item.Connection)
+	selected := make([]config.Connection, 0, m.selectedCount)
+	for i := range m.items {
+		if m.items[i].Selected {
+			selected = append(selected, m.items[i].Connection)
 		}
 	}
 	return selected
@@ -304,4 +305,3 @@ func (m ImportModel) HasItems() bool {
 func (m ImportModel) Error() error {
 	return m.err
 }
-
