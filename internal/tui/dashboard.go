@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -35,26 +37,32 @@ type sshFinishedMsg struct {
 	err error
 }
 
-type healthCheckResultMsg struct {
-	id     string
-	status health.Status
-}
-
 type listItem struct {
 	connection *config.Connection
-	isProject  bool
-	isEnv      bool
-	label      string
-	indent     int
-	expanded   bool
+	row        int // Display row, including any preceding group headings.
+}
+
+type rowKind int
+
+const (
+	connectionRow rowKind = iota
+	projectRow
+	envRow
+)
+
+type displayRow struct {
+	kind        rowKind
+	filterIndex int
 }
 
 type Model struct {
 	config       *config.Config
 	configPath   string
 	version      string
-	items        []listItem
-	filtered     []int
+	grouped      []*config.Connection
+	filtered     []listItem
+	rows         []displayRow
+	maxIDWidth   int
 	cursor       int
 	filter       textinput.Model
 	filtering    bool
@@ -64,7 +72,7 @@ type Model struct {
 	view         viewState
 	form         FormModel
 	help         HelpModel
-	pasteInput   textinput.Model
+	pasteInput   *textinput.Model
 	statusMsg    string
 	deleteTarget *config.Connection
 	// Tag filtering
@@ -73,16 +81,21 @@ type Model struct {
 	tagCursor  int
 	// Recent connections
 	history      *config.History
+	lastUsed     map[string]time.Time
 	sortByRecent bool
 	// Import modal
 	importModel ImportModel
 	// Export modal
-	exportModel ExportModel
+	exportModel *ExportModel
 	// Theme picker modal
 	themePickerModel ThemePickerModel
 	// Health checks
-	healthStatus  map[string]health.Status
-	healthEnabled bool
+	healthEnabled    bool
+	healthStatus     map[healthTarget]health.Status
+	healthTargets    []healthTarget
+	nextCheck        int
+	healthGeneration uint64
+	healthView       string
 }
 
 func NewModel(cfg *config.Config, version, configPath string) Model {
@@ -94,146 +107,52 @@ func NewModel(cfg *config.Config, version, configPath string) Model {
 	ti.CharLimit = 50
 	ti.Width = 30
 
-	paste := textinput.New()
-	paste.Placeholder = "user@host:port or ssh user@host -p 22"
-	paste.CharLimit = 200
-	paste.Width = 50
-
-	// Load history (ignore errors - history is optional)
-	history, _ := config.LoadHistory()
-	if history == nil {
-		history = &config.History{}
-	}
-
 	InitTheme(cfg)
-
-	healthEnabled := cfg.Defaults.HealthCheckEnabled()
-	healthStatus := make(map[string]health.Status)
-	if healthEnabled {
-		for _, conn := range cfg.Connections {
-			healthStatus[conn.ID] = health.StatusChecking
-		}
-	}
 
 	m := Model{
 		config:        cfg,
 		configPath:    configPath,
 		version:       version,
 		filter:        ti,
-		pasteInput:    paste,
-		filtered:      []int{},
 		view:          viewList,
 		help:          NewHelpModel(),
 		activeTags:    make(map[string]bool),
-		history:       history,
-		healthStatus:  healthStatus,
-		healthEnabled: healthEnabled,
+		healthEnabled: cfg.Defaults.HealthCheckEnabled(),
 	}
 
-	m.buildItems()
-	m.collectTags()
-	m.resetFilter()
-
+	m.refresh()
 	return m
 }
 
-func (m *Model) buildItems() {
-	m.items = []listItem{}
-
-	groups := m.groupConnections()
-	for _, project := range sortedMapKeys(groups) {
-		envs := groups[project]
-
-		if project != "" {
-			m.items = append(m.items, listItem{
-				isProject: true,
-				label:     project,
-				indent:    0,
-				expanded:  true,
-			})
-		}
-
-		for _, env := range sortedMapKeys(envs) {
-			conns := envs[env]
-
-			if env != "" && project != "" {
-				m.items = append(m.items, listItem{
-					isEnv:    true,
-					label:    env,
-					indent:   1,
-					expanded: true,
-				})
-			}
-
-			indent := 0
-			if project != "" {
-				indent++
-			}
-			if env != "" {
-				indent++
-			}
-
-			for _, conn := range conns {
-				c := conn
-				m.items = append(m.items, listItem{
-					connection: &c,
-					indent:     indent,
-				})
-			}
-		}
+// Browsing and searching do not need a history file. Load it on the first
+// recent sort or connection, and skip recording if the file is unreadable.
+func (m *Model) loadHistory() *config.History {
+	if m.history == nil {
+		m.history, _ = config.LoadHistory()
 	}
-}
-
-func (m *Model) groupConnections() map[string]map[string][]config.Connection {
-	groups := make(map[string]map[string][]config.Connection)
-
-	for _, conn := range m.config.Connections {
-		project := conn.Project
-		env := conn.Env
-
-		if groups[project] == nil {
-			groups[project] = make(map[string][]config.Connection)
-		}
-		groups[project][env] = append(groups[project][env], conn)
-	}
-
-	return groups
+	return m.history
 }
 
 func (m *Model) collectTags() {
 	tagSet := make(map[string]bool)
-	for _, conn := range m.config.Connections {
-		for _, tag := range conn.Tags {
+	for i := range m.config.Connections {
+		for _, tag := range m.config.Connections[i].Tags {
 			tagSet[tag] = true
+		}
+	}
+	for tag := range m.activeTags {
+		if !tagSet[tag] {
+			delete(m.activeTags, tag)
 		}
 	}
 	m.allTags = make([]string, 0, len(tagSet))
 	for tag := range tagSet {
 		m.allTags = append(m.allTags, tag)
 	}
-	// Sort tags alphabetically
-	for i := 0; i < len(m.allTags)-1; i++ {
-		for j := i + 1; j < len(m.allTags); j++ {
-			if m.allTags[i] > m.allTags[j] {
-				m.allTags[i], m.allTags[j] = m.allTags[j], m.allTags[i]
-			}
-		}
-	}
-}
-
-func (m *Model) hasActiveTagFilter() bool {
-	for _, active := range m.activeTags {
-		if active {
-			return true
-		}
-	}
-	return false
+	slices.Sort(m.allTags)
 }
 
 func (m *Model) matchesTags(conn *config.Connection) bool {
-	if !m.hasActiveTagFilter() {
-		return true
-	}
 	for tag, active := range m.activeTags {
 		if !active {
 			continue
@@ -253,139 +172,127 @@ func (m *Model) matchesTags(conn *config.Connection) bool {
 }
 
 func (m *Model) resetFilter() {
-	m.filtered = []int{}
-	for i, item := range m.items {
-		if item.connection != nil && m.matchesTags(item.connection) {
-			m.filtered = append(m.filtered, i)
+	m.filtered = make([]listItem, 0, len(m.grouped))
+	for _, conn := range m.grouped {
+		if m.matchesTags(conn) {
+			m.filtered = append(m.filtered, listItem{connection: conn})
 		}
 	}
-	m.sortFiltered()
+	m.layoutList(true)
 	if m.cursor >= len(m.filtered) {
 		m.cursor = max(0, len(m.filtered)-1)
 	}
 }
 
 func (m *Model) applyFilter(query string) {
-	if query == "" && !m.hasActiveTagFilter() {
+	if query == "" {
 		m.resetFilter()
+		if len(m.activeTags) != 0 {
+			m.cursor = 0
+		}
 		return
 	}
 
-	// Build a map of connection ID to item index for efficient lookup
-	idToIndex := make(map[string]int)
-	for i, item := range m.items {
-		if item.connection != nil {
-			idToIndex[item.connection.ID] = i
+	matches := fuzzy.FindMatches(query, m.config.Connections)
+	m.filtered = make([]listItem, 0, len(matches))
+	for _, match := range matches {
+		if m.matchesTags(match.Connection) {
+			m.filtered = append(m.filtered, listItem{connection: match.Connection})
 		}
 	}
-
-	m.filtered = []int{}
-
-	if query == "" {
-		// Only tag filtering active
-		for i, item := range m.items {
-			if item.connection != nil && m.matchesTags(item.connection) {
-				m.filtered = append(m.filtered, i)
-			}
-		}
-	} else {
-		// Use sophisticated fuzzy matching with scoring for consistency with CLI
-		matches := fuzzy.FindMatches(query, m.config.Connections)
-
-		// Convert matches to filtered indices, preserving score-based order
-		// Also apply tag filter
-		for _, match := range matches {
-			if !m.matchesTags(match.Connection) {
-				continue
-			}
-			if idx, ok := idToIndex[match.Connection.ID]; ok {
-				m.filtered = append(m.filtered, idx)
-			}
-		}
-	}
-	m.sortFiltered()
+	m.layoutList(false)
 	m.cursor = 0
 }
 
-// sortFiltered sorts the filtered list by recent usage if enabled
-func (m *Model) sortFiltered() {
-	if !m.sortByRecent || m.history == nil {
-		return
+func (m *Model) sortByLastUsed() {
+	// Build on demand and share across keystrokes until usage changes.
+	if m.lastUsed == nil {
+		m.lastUsed = make(map[string]time.Time, len(m.history.Entries))
+		for _, entry := range m.history.Entries {
+			if _, ok := m.lastUsed[entry.ID]; !ok {
+				m.lastUsed[entry.ID] = entry.LastUsed
+			}
+		}
+	}
+	slices.SortStableFunc(m.filtered, func(a, b listItem) int {
+		ta, hasA := m.lastUsed[a.connection.ID]
+		tb, hasB := m.lastUsed[b.connection.ID]
+		switch {
+		case hasA && !hasB:
+			return -1
+		case !hasA && hasB:
+			return 1
+		default:
+			return tb.Compare(ta)
+		}
+	})
+}
+
+// Compute positions and alignment only when the filter, order or data change.
+// Navigation, clicks and health updates then only visit the visible rows.
+func (m *Model) layoutList(grouped bool) {
+	m.healthView = ""
+	if m.sortByRecent && len(m.filtered) > 1 && m.loadHistory() != nil {
+		m.sortByLastUsed()
 	}
 
-	sort.SliceStable(m.filtered, func(i, j int) bool {
-		connI := m.items[m.filtered[i]].connection
-		connJ := m.items[m.filtered[j]].connection
-		if connI == nil || connJ == nil {
-			return false
+	m.maxIDWidth = 0
+	capacity := len(m.filtered)
+	if grouped {
+		// At most two additional heading rows per connection.
+		capacity *= 3
+	}
+	m.rows = make([]displayRow, 0, capacity)
+	var project, env string
+	for i, item := range m.filtered {
+		conn := item.connection
+		m.maxIDWidth = max(m.maxIDWidth, len(conn.ID))
+		if grouped {
+			if conn.Project != "" && conn.Project != project {
+				m.rows = append(m.rows, displayRow{projectRow, i})
+			}
+			if conn.Env != "" && (conn.Env != env || conn.Project != project) {
+				m.rows = append(m.rows, displayRow{envRow, i})
+			}
+			project, env = conn.Project, conn.Env
 		}
+		m.filtered[i].row = len(m.rows)
+		m.rows = append(m.rows, displayRow{connectionRow, i})
+	}
+}
 
-		timeI, okI := m.history.GetLastUsed(connI.ID)
-		timeJ, okJ := m.history.GetLastUsed(connJ.ID)
-
-		// Connections with no history go to the bottom
-		if !okI && !okJ {
-			return false
-		}
-		if !okI {
-			return false
-		}
-		if !okJ {
-			return true
-		}
-
-		return timeI.After(timeJ)
-	})
+func (m *Model) visibleRows() []displayRow {
+	if len(m.filtered) == 0 {
+		return nil
+	}
+	height := m.visibleListHeight()
+	start := max(0, m.filtered[m.cursor].row-height+1)
+	return m.rows[start:min(start+height, len(m.rows))]
 }
 
 func (m *Model) selectedConnection() *config.Connection {
 	if len(m.filtered) == 0 || m.cursor >= len(m.filtered) {
 		return nil
 	}
-	idx := m.filtered[m.cursor]
-	return m.items[idx].connection
+	return m.filtered[m.cursor].connection
 }
 
 func (m *Model) refresh() {
-	m.buildItems()
+	m.grouped = config.GroupedConnections(m.config.Connections)
+	m.collectTags()
 	m.applyFilter(m.filter.Value())
-	if m.healthEnabled {
-		// Clean stale entries and mark new connections for checking
-		current := make(map[string]bool)
-		for _, conn := range m.config.Connections {
-			current[conn.ID] = true
-			if _, exists := m.healthStatus[conn.ID]; !exists {
-				m.healthStatus[conn.ID] = health.StatusChecking
-			}
-		}
-		for id := range m.healthStatus {
-			if !current[id] {
-				delete(m.healthStatus, id)
-			}
-		}
-	}
+	m.prepareHealthChecks()
 }
 
 func (m Model) Init() tea.Cmd {
 	return m.buildHealthCheckCmd()
 }
 
-func (m Model) buildHealthCheckCmd() tea.Cmd {
-	if !m.healthEnabled {
-		return nil
-	}
-	var cmds []tea.Cmd
-	for _, conn := range m.config.Connections {
-		conn := conn
-		cmds = append(cmds, func() tea.Msg {
-			status := health.CheckTCP(conn.Host, conn.Port)
-			return healthCheckResultMsg{id: conn.ID, status: status}
-		})
-	}
-	return tea.Batch(cmds...)
-}
-
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if result, ok := msg.(healthCheckResultMsg); ok {
+		return m.updateHealth(result)
+	}
+	m.healthView = ""
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -416,9 +323,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case healthCheckResultMsg:
-		m.healthStatus[msg.id] = msg.status
-		return m, nil
 	case sshFinishedMsg:
 		if msg.err != nil {
 			m.statusMsg = fmt.Sprintf("SSH session ended with error: %v", msg.err)
@@ -443,8 +347,11 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			var cmd tea.Cmd
+			previous := m.filter.Value()
 			m.filter, cmd = m.filter.Update(msg)
-			m.applyFilter(m.filter.Value())
+			if value := m.filter.Value(); value != previous {
+				m.applyFilter(value)
+			}
 			return m, cmd
 		}
 
@@ -496,9 +403,10 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if conn := m.selectedConnection(); conn != nil {
 				// Record history before connecting
-				if m.history != nil {
-					m.history.RecordUsage(conn.ID)
-					_ = m.history.Save()
+				if history := m.loadHistory(); history != nil {
+					history.RecordUsage(conn.ID)
+					m.lastUsed = nil
+					_ = history.Save()
 				}
 				var binary string
 				var args []string
@@ -539,8 +447,12 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, textinput.Blink
 			}
 		case "p":
-			m.pasteInput.SetValue("")
-			m.pasteInput.Focus()
+			paste := textinput.New()
+			paste.Placeholder = "user@host:port or ssh user@host -p 22"
+			paste.CharLimit = 200
+			paste.Width = 50
+			paste.Focus()
+			m.pasteInput = &paste
 			m.view = viewPaste
 			return m, textinput.Blink
 		case "y":
@@ -577,31 +489,28 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "R":
 			if m.healthEnabled {
-				for _, conn := range m.config.Connections {
-					m.healthStatus[conn.ID] = health.StatusChecking
-				}
+				m.healthStatus = nil
+				m.prepareHealthChecks()
 				return m, m.buildHealthCheckCmd()
 			}
 			return m, nil
 		case "x":
-			// Build list of currently filtered connections for export
-			var conns []config.Connection
-			for _, idx := range m.filtered {
-				if m.items[idx].connection != nil {
-					conns = append(conns, *m.items[idx].connection)
-				}
-			}
-			if len(conns) == 0 {
+			if len(m.filtered) == 0 {
 				m.statusMsg = "No connections to export"
 				return m, nil
 			}
-			m.exportModel = NewExportModel(conns, m.width, m.height)
+			items := make([]ExportItem, len(m.filtered))
+			for i, item := range m.filtered {
+				items[i] = ExportItem{Connection: *item.connection, Selected: true}
+			}
+			modal := newExportModel(items, m.width, m.height)
+			m.exportModel = &modal
 			m.view = viewExport
 			return m, nil
 		case "i":
 			// Build set of existing IDs
-			existingIDs := make(map[string]bool)
-			for _, conn := range m.config.Connections {
+			existingIDs := make(map[string]bool, len(m.grouped))
+			for _, conn := range m.grouped {
 				existingIDs[conn.ID] = true
 			}
 			m.importModel = NewImportModel(existingIDs, "", m.configPath, m.width, m.height)
@@ -641,49 +550,9 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		listStartY := m.listStartY()
 		clickedLine := msg.Y - listStartY
 
-		if clickedLine < 0 || len(m.filtered) == 0 {
-			return m, nil
-		}
-
-		// Find the item at the clicked line (accounting for project/env headers)
-		displayLine := 0
-		lastProject := ""
-		lastEnv := ""
-		notFiltering := m.filter.Value() == ""
-
-		for fi, idx := range m.filtered {
-			item := m.items[idx]
-			conn := item.connection
-			if conn == nil {
-				continue
-			}
-
-			// Count header lines when not filtering
-			if notFiltering {
-				if conn.Project != "" && conn.Project != lastProject {
-					if displayLine == clickedLine {
-						// Clicked on project header, ignore
-						return m, nil
-					}
-					displayLine++
-					lastEnv = ""
-				}
-				if conn.Env != "" && (conn.Env != lastEnv || conn.Project != lastProject) {
-					if displayLine == clickedLine {
-						// Clicked on env header, ignore
-						return m, nil
-					}
-					displayLine++
-				}
-				lastProject = conn.Project
-				lastEnv = conn.Env
-			}
-
-			if displayLine == clickedLine {
-				m.cursor = fi
-				return m, nil
-			}
-			displayLine++
+		rows := m.visibleRows()
+		if clickedLine >= 0 && clickedLine < len(rows) && rows[clickedLine].kind == connectionRow {
+			m.cursor = rows[clickedLine].filterIndex
 		}
 	}
 	return m, nil
@@ -791,10 +660,12 @@ func (m Model) updatePaste(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "esc":
+			m.pasteInput = nil
 			m.view = viewList
 			return m, nil
 		case "enter":
 			input := m.pasteInput.Value()
+			m.pasteInput = nil
 			conn := ParseSSHString(input)
 			if conn == nil {
 				m.statusMsg = "Could not parse SSH string"
@@ -808,8 +679,8 @@ func (m Model) updatePaste(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	var cmd tea.Cmd
-	m.pasteInput, cmd = m.pasteInput.Update(msg)
+	paste, cmd := m.pasteInput.Update(msg)
+	m.pasteInput = &paste
 	return m, cmd
 }
 
@@ -824,7 +695,11 @@ func (m Model) updateTagPicker(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Toggle selected tag
 			if m.tagCursor < len(m.allTags) {
 				tag := m.allTags[m.tagCursor]
-				m.activeTags[tag] = !m.activeTags[tag]
+				if m.activeTags[tag] {
+					delete(m.activeTags, tag)
+				} else {
+					m.activeTags[tag] = true
+				}
 				m.applyFilter(m.filter.Value())
 			}
 			return m, nil
@@ -853,12 +728,14 @@ func (m Model) updateImport(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.importModel, cmd = m.importModel.Update(msg)
 
 	if m.importModel.Cancelled() {
+		m.importModel = ImportModel{}
 		m.view = viewList
 		return m, nil
 	}
 
 	if m.importModel.Confirmed() {
 		selected := m.importModel.SelectedConnections()
+		m.importModel = ImportModel{}
 		if len(selected) == 0 {
 			m.statusMsg = "No connections selected"
 			m.view = viewList
@@ -866,9 +743,7 @@ func (m Model) updateImport(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Add selected connections
-		for _, conn := range selected {
-			m.config.AddConnection(conn)
-		}
+		m.config.Connections = append(m.config.Connections, selected...)
 
 		// Save config
 		if err := m.config.Save(m.configPath); err != nil {
@@ -878,7 +753,6 @@ func (m Model) updateImport(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		m.refresh()
-		m.collectTags()
 		m.view = viewList
 		return m, m.buildHealthCheckCmd()
 	}
@@ -887,23 +761,22 @@ func (m Model) updateImport(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) updateExport(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
-	m.exportModel, cmd = m.exportModel.Update(msg)
-
-	if m.exportModel.Cancelled() {
+	modal, cmd := m.exportModel.Update(msg)
+	m.exportModel = nil
+	if modal.Cancelled() {
 		m.view = viewList
 		return m, nil
 	}
 
-	if m.exportModel.Confirmed() {
-		selected := m.exportModel.SelectedConnections()
+	if modal.Confirmed() {
+		selected := modal.SelectedConnections()
 		if len(selected) == 0 {
 			m.statusMsg = "No connections selected"
 			m.view = viewList
 			return m, nil
 		}
 
-		outputPath := m.exportModel.OutputPath()
+		outputPath := modal.OutputPath()
 		exportCfg := export.BuildExportConfig(selected)
 
 		f, err := os.Create(outputPath)
@@ -924,6 +797,7 @@ func (m Model) updateExport(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	m.exportModel = &modal
 	return m, cmd
 }
 
@@ -979,6 +853,9 @@ func (m Model) View() string {
 	case viewThemePicker:
 		return m.themePickerModel.View()
 	default:
+		if m.healthView != "" {
+			return m.healthView
+		}
 		return m.renderList()
 	}
 }
@@ -1040,21 +917,19 @@ func (m Model) renderFilterBar() string {
 		filterView = statusStyle.Render(fmt.Sprintf(" %d connections", len(m.filtered)))
 	}
 
-	// Append active tags
-	var activeTags []string
+	if len(m.activeTags) == 0 {
+		return filterView
+	}
+	var b strings.Builder
+	b.WriteString(filterView)
+	b.WriteByte(' ')
 	for _, tag := range m.allTags {
 		if m.activeTags[tag] {
-			activeTags = append(activeTags, tag)
+			b.WriteByte(' ')
+			b.WriteString(panelTagStyle.Render(tag))
 		}
 	}
-	if len(activeTags) > 0 {
-		filterView += " "
-		for _, tag := range activeTags {
-			filterView += " " + panelTagStyle.Render(tag)
-		}
-	}
-
-	return filterView
+	return b.String()
 }
 
 func (m Model) renderListContent() string {
@@ -1066,133 +941,64 @@ func (m Model) renderListContent() string {
 		return emptyStyle.Render("No connections match your filter.")
 	}
 
-	// Calculate max ID width for column alignment
-	maxIDWidth := 0
-	for _, i := range m.filtered {
-		item := m.items[i]
-		if item.connection != nil && len(item.connection.ID) > maxIDWidth {
-			maxIDWidth = len(item.connection.ID)
-		}
-	}
-
-	// Build visible lines including group headers
-	type displayLine struct {
-		text        string
-		filterIndex int // -1 for group headers
-	}
-	var lines []displayLine
-
-	lastProject := ""
-	lastEnv := ""
-	notFiltering := m.filter.Value() == ""
-
-	for fi, idx := range m.filtered {
-		item := m.items[idx]
-		conn := item.connection
-		if conn == nil {
-			continue
-		}
-
-		// Insert project/env headers when grouping changes
-		if notFiltering {
-			if conn.Project != "" && conn.Project != lastProject {
-				lines = append(lines, displayLine{
-					text:        projectStyle.Render(conn.Project),
-					filterIndex: -1,
-				})
-				lastEnv = "" // reset env on project change
-			}
-			if conn.Env != "" && (conn.Env != lastEnv || conn.Project != lastProject) {
-				indent := ""
-				if conn.Project != "" {
-					indent = "  "
-				}
-				lines = append(lines, displayLine{
-					text:        indent + envStyle.Render(conn.Env),
-					filterIndex: -1,
-				})
-			}
-			lastProject = conn.Project
-			lastEnv = conn.Env
-		}
-
-		// Build connection line
-		isSelected := fi == m.cursor
-		id := conn.ID
-		padded := id + strings.Repeat(" ", maxIDWidth-len(id))
-		host := conn.Host
-		user := conn.EffectiveUser()
-
-		userHost := hostStyle.Render(host)
-		if user != "" {
-			userHost = userStyle.Render(user) + "@" + hostStyle.Render(host)
-		}
-		portStr := ""
-		if conn.Port != 0 && conn.Port != 22 {
-			portStr = portStyle.Render(fmt.Sprintf(":%d", conn.Port))
-		}
-
-		// Calculate indent based on grouping
-		indent := ""
-		if conn.Project != "" {
-			indent = "  " // Under project
-			if conn.Env != "" {
-				indent = "    " // Under project + env
-			}
-		}
-
-		// Health indicator
-		healthDot := ""
-		if m.healthEnabled {
-			status := m.healthStatus[conn.ID]
-			switch status {
-			case health.StatusReachable:
-				healthDot = healthReachableStyle.Render("●") + " "
-			case health.StatusUnreachable:
-				healthDot = healthUnreachableStyle.Render("●") + " "
-			default:
-				healthDot = healthCheckingStyle.Render("○") + " "
-			}
-		}
-
-		var line string
-		if isSelected {
-			line = indent + selectedItemStyle.Render(">") + " " + selectedItemStyle.Render(padded) + "  " + userHost + portStr + " " + healthDot
-		} else {
-			line = indent + "  " + itemStyle.Render(padded) + "  " + userHost + portStr + " " + healthDot
-		}
-
-		lines = append(lines, displayLine{text: line, filterIndex: fi})
-	}
-
-	// Calculate visible range based on cursor position in display lines
-	listHeight := m.visibleListHeight()
-
-	// Find the display line index that corresponds to the cursor
-	cursorDisplayIdx := 0
-	for i, dl := range lines {
-		if dl.filterIndex == m.cursor {
-			cursorDisplayIdx = i
-			break
-		}
-	}
-
-	start := 0
-	if cursorDisplayIdx >= listHeight {
-		start = cursorDisplayIdx - listHeight + 1
-	}
-	end := start + listHeight
-	if end > len(lines) {
-		end = len(lines)
-	}
-
 	var b strings.Builder
-	for i := start; i < end; i++ {
-		b.WriteString(lines[i].text)
-		b.WriteString("\n")
+	for _, row := range m.visibleRows() {
+		conn := m.filtered[row.filterIndex].connection
+		switch row.kind {
+		case projectRow:
+			b.WriteString(projectStyle.Render(conn.Project))
+		case envRow:
+			if conn.Project != "" {
+				b.WriteString("  ")
+			}
+			b.WriteString(envStyle.Render(conn.Env))
+		case connectionRow:
+			m.writeConnection(&b, conn, row.filterIndex == m.cursor)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func (m *Model) writeConnection(b *strings.Builder, conn *config.Connection, selected bool) {
+	if conn.Project != "" {
+		b.WriteString("  ")
+		if conn.Env != "" {
+			b.WriteString("  ")
+		}
+	}
+	padded := conn.ID + strings.Repeat(" ", m.maxIDWidth-len(conn.ID))
+	if selected {
+		b.WriteString(selectedItemStyle.Render(">"))
+		b.WriteByte(' ')
+		b.WriteString(selectedItemStyle.Render(padded))
+	} else {
+		b.WriteString("  ")
+		b.WriteString(itemStyle.Render(padded))
 	}
 
-	return b.String()
+	b.WriteString("  ")
+	if user := conn.EffectiveUser(); user != "" {
+		b.WriteString(userStyle.Render(user))
+		b.WriteByte('@')
+	}
+	b.WriteString(hostStyle.Render(conn.Host))
+	if conn.Port != 0 && conn.Port != 22 {
+		b.WriteString(portStyle.Render(":" + strconv.Itoa(conn.Port)))
+	}
+	b.WriteByte(' ')
+
+	if m.healthEnabled {
+		switch m.healthStatus[targetFor(conn)] {
+		case health.StatusReachable:
+			b.WriteString(healthReachableStyle.Render("●"))
+		case health.StatusUnreachable:
+			b.WriteString(healthUnreachableStyle.Render("●"))
+		default:
+			b.WriteString(healthCheckingStyle.Render("○"))
+		}
+		b.WriteByte(' ')
+	}
 }
 
 func (m Model) renderFooter() string {
@@ -1303,7 +1109,16 @@ func (m Model) renderTagPicker() string {
 		b.WriteString(helpDescStyle.Render("Select tags to filter connections (AND logic):"))
 		b.WriteString("\n\n")
 
-		for i, tag := range m.allTags {
+		// Reserve space for the heading, instructions, scroll hints and footer.
+		visible := max(3, m.height-8)
+		start := max(0, m.tagCursor-visible+1)
+		end := min(len(m.allTags), start+visible)
+		if start > 0 {
+			b.WriteString(helpDescStyle.Render("  ↑ more above"))
+			b.WriteByte('\n')
+		}
+		for i := start; i < end; i++ {
+			tag := m.allTags[i]
 			isSelected := m.tagCursor == i
 			isActive := m.activeTags[tag]
 
@@ -1313,8 +1128,6 @@ func (m Model) renderTagPicker() string {
 				checkbox = "[✓]"
 			}
 
-			line := "  " + checkbox + " " + tag
-
 			if isSelected {
 				b.WriteString(selectedItemStyle.Render("> " + checkbox + " " + tag))
 			} else if isActive {
@@ -1323,7 +1136,10 @@ func (m Model) renderTagPicker() string {
 				b.WriteString("  " + helpDescStyle.Render(checkbox+" "+tag))
 			}
 			b.WriteString("\n")
-			_ = line // silence unused
+		}
+		if end < len(m.allTags) {
+			b.WriteString(helpDescStyle.Render(fmt.Sprintf("  ↓ %d more below", len(m.allTags)-end)))
+			b.WriteByte('\n')
 		}
 	}
 
@@ -1335,32 +1151,6 @@ func (m Model) renderTagPicker() string {
 	b.WriteString(helpKeyStyle.Render("esc/t") + " " + helpDescStyle.Render("close"))
 
 	return b.String()
-}
-
-func sortedMapKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-
-	// Sort with empty string first
-	for i := 0; i < len(keys)-1; i++ {
-		for j := i + 1; j < len(keys); j++ {
-			swap := false
-			if keys[i] == "" {
-				swap = false
-			} else if keys[j] == "" {
-				swap = true
-			} else if keys[i] > keys[j] {
-				swap = true
-			}
-			if swap {
-				keys[i], keys[j] = keys[j], keys[i]
-			}
-		}
-	}
-
-	return keys
 }
 
 func Run(cfg *config.Config, version, configPath string) error {

@@ -253,8 +253,7 @@ func TestFuzzyFilterScoring(t *testing.T) {
 
 	// First result should be "prod" (exact match, score 1000)
 	if len(m.filtered) > 0 {
-		idx := m.filtered[0]
-		conn := m.items[idx].connection
+		conn := m.filtered[0].connection
 		if conn.ID != "prod" {
 			t.Errorf("expected first result to be 'prod' (exact match), got %q", conn.ID)
 		}
@@ -262,8 +261,7 @@ func TestFuzzyFilterScoring(t *testing.T) {
 
 	// Second result should be "prod-server" (prefix match, higher score than substring)
 	if len(m.filtered) > 1 {
-		idx := m.filtered[1]
-		conn := m.items[idx].connection
+		conn := m.filtered[1].connection
 		if conn.ID != "prod-server" {
 			t.Errorf("expected second result to be 'prod-server' (prefix match), got %q", conn.ID)
 		}
@@ -291,8 +289,7 @@ func TestFuzzyFilterSubsequence(t *testing.T) {
 	}
 
 	if len(m.filtered) > 0 {
-		idx := m.filtered[0]
-		conn := m.items[idx].connection
+		conn := m.filtered[0].connection
 		if conn.ID != "myapp-prod-web" {
 			t.Errorf("expected fuzzy match 'myapp-prod-web', got %q", conn.ID)
 		}
@@ -373,8 +370,7 @@ func TestTagFilterWithTextFilter(t *testing.T) {
 	}
 
 	if len(m.filtered) > 0 {
-		idx := m.filtered[0]
-		conn := m.items[idx].connection
+		conn := m.filtered[0].connection
 		if conn.ID != "web-prod" {
 			t.Errorf("expected 'web-prod', got %q", conn.ID)
 		}
@@ -511,6 +507,7 @@ func TestMouseClickSelection(t *testing.T) {
 }
 
 func TestSelectConnection(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	cfg := testConfig()
 	m := NewModel(cfg, "1.0.0", "")
 
@@ -644,6 +641,8 @@ func TestQuit(t *testing.T) {
 // Integration test using teatest
 func TestDashboardIntegration(t *testing.T) {
 	cfg := testConfig()
+	enabled := false
+	cfg.Defaults.HealthCheck = &enabled
 	m := NewModel(cfg, "1.0.0", "")
 
 	tm := teatest.NewTestModel(t, m, teatest.WithInitialTermSize(80, 24))
@@ -719,5 +718,85 @@ func TestParseSSHString(t *testing.T) {
 				t.Errorf("port: got %d, want %d", conn.Port, tt.wantPort)
 			}
 		})
+	}
+}
+
+func TestScrolledGroupedRowsAndMouseSelection(t *testing.T) {
+	cfg := &config.Config{Connections: []config.Connection{
+		{ID: "long-offscreen-name", Project: "alpha", Env: "other"},
+		{ID: "first", Project: "beta", Env: "prod"},
+		{ID: "second", Project: "beta", Env: "prod"},
+		{ID: "last", Project: "beta", Env: "prod"},
+	}}
+	m := NewModel(cfg, "test", "")
+	m.width, m.height = 100, 12 // Five rows in the viewport.
+	m.cursor = 3
+	lines := strings.Split(strings.TrimSuffix(m.renderListContent(), "\n"), "\n")
+	if len(lines) != 5 || !strings.Contains(lines[0], "beta") || !strings.Contains(lines[1], "prod") ||
+		!strings.Contains(lines[2], "first") || !strings.Contains(lines[4], "last") {
+		t.Fatalf("unexpected visible rows: %q", lines)
+	}
+	if m.maxIDWidth != len("long-offscreen-name") {
+		t.Fatalf("expected offscreen ID to determine alignment, got %d", m.maxIDWidth)
+	}
+	click := func(row int) {
+		next, _ := m.Update(tea.MouseMsg{
+			Button: tea.MouseButtonLeft, Action: tea.MouseActionRelease, Y: m.listStartY() + row,
+		})
+		m = next.(Model)
+	}
+	click(0)
+	click(1)
+	click(5)
+	if m.cursor != 3 {
+		t.Fatal("header or footer click moved the cursor")
+	}
+	click(2)
+	if got := m.selectedConnection().ID; got != "first" {
+		t.Fatalf("clicked first visible connection, selected %s", got)
+	}
+	m.filter.SetValue("beta")
+	m.applyFilter(m.filter.Value())
+	if strings.Contains(m.renderListContent(), "prod") || len(m.visibleRows()) != 3 {
+		t.Fatal("text filter should hide project and environment headings")
+	}
+}
+
+func TestRecentOrderPreservesTiesAndUpdatesAfterUse(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	m := NewModel(testConfig(), "test", "")
+	if m.history != nil {
+		t.Fatal("history loaded before first use")
+	}
+	history := &config.History{Entries: []config.HistoryEntry{
+		{ID: "staging", LastUsed: time.Unix(100, 0)},
+		{ID: "prod-server", LastUsed: time.Unix(100, 0)},
+	}}
+	if err := history.Save(); err != nil {
+		t.Fatal(err)
+	}
+	m.sortByRecent = true
+	m.resetFilter()
+	for i, id := range []string{"prod-server", "staging", "dev-server"} {
+		if got := m.filtered[i].connection.ID; got != id {
+			t.Fatalf("row %d: got %s want %s", i, got, id)
+		}
+	}
+	m.cursor = 2
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(Model)
+	m.resetFilter()
+	if got := m.filtered[0].connection.ID; got != "dev-server" {
+		t.Fatalf("last use was not reflected, first row %s", got)
+	}
+}
+
+func TestTagPickerScrollsToSelectedTag(t *testing.T) {
+	m := NewModel(dashboardConfig(100), "test", "")
+	m.height = 12
+	m.tagCursor = len(m.allTags) - 1
+	view := m.renderTagPicker()
+	if !strings.Contains(view, m.allTags[m.tagCursor]) || strings.Contains(view, m.allTags[0]) {
+		t.Fatal("expected only the last window of tags")
 	}
 }
