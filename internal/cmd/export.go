@@ -7,6 +7,7 @@ import (
 
 	"github.com/danmartuszewski/hop/internal/config"
 	"github.com/danmartuszewski/hop/internal/export"
+	"github.com/danmartuszewski/hop/internal/fuzzy"
 	"github.com/spf13/cobra"
 )
 
@@ -74,21 +75,12 @@ func runExport(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		for _, conn := range cfg.Connections {
-			if len(idSet) > 0 && !idSet[conn.ID] {
-				continue
-			}
-			if exportProject != "" && !strings.EqualFold(conn.Project, exportProject) {
-				continue
-			}
-			if exportEnv != "" && !strings.EqualFold(conn.Env, exportEnv) {
-				continue
-			}
-			if exportTag != "" && !hasTag(conn, exportTag) {
-				continue
-			}
-			filtered = append(filtered, conn)
-		}
+		filtered = fuzzy.FilterConnections(cfg.Connections, func(conn *config.Connection) bool {
+			return (len(idSet) == 0 || idSet[conn.ID]) &&
+				(exportProject == "" || strings.EqualFold(conn.Project, exportProject)) &&
+				(exportEnv == "" || strings.EqualFold(conn.Env, exportEnv)) &&
+				(exportTag == "" || hasTag(conn, exportTag))
+		})
 	}
 
 	if len(filtered) == 0 {
@@ -115,7 +107,7 @@ func runExport(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func hasTag(conn config.Connection, tag string) bool {
+func hasTag(conn *config.Connection, tag string) bool {
 	for _, t := range conn.Tags {
 		if strings.EqualFold(t, tag) {
 			return true

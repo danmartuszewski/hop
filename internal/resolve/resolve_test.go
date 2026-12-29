@@ -1,6 +1,7 @@
 package resolve
 
 import (
+	"regexp"
 	"testing"
 
 	"github.com/danmartuszewski/hop/internal/config"
@@ -155,6 +156,33 @@ func TestMatchMethodString(t *testing.T) {
 		got := tt.method.String()
 		if got != tt.expected {
 			t.Errorf("MatchMethod(%d).String() = %q, want %q", tt.method, got, tt.expected)
+		}
+	}
+}
+
+func TestResolveEmptyNamedGroupTakesPrecedence(t *testing.T) {
+	cfg := testConfig()
+	cfg.Groups["prod"] = nil
+	result, err := ResolveTarget("prod", cfg)
+	if err != nil || result.Method != MatchNamedGroup || result.Connections != nil {
+		t.Fatalf("got %+v, %v, want empty named group", result, err)
+	}
+}
+
+func TestGlobMatcherAgreesWithRegexp(t *testing.T) {
+	for _, pattern := range []string{"*", "*ab", "ab*", "a*b", "ab*ab", "*a*b", "a?b", "ä*", "a.[]*", "\ufffd*", "\xff*"} {
+		re, reErr := regexp.Compile(globToRegex(pattern))
+		match, err := globMatcher(pattern)
+		if (err != nil) != (reErr != nil) {
+			t.Fatalf("glob %q: got %v, regexp returned %v", pattern, err, reErr)
+		}
+		if err != nil {
+			continue
+		}
+		for _, id := range []string{"", "a", "ab", "abab", "a\nb", "a.[]b", "äΩ", "a\xffb", "\xff"} {
+			if match(id) != re.MatchString(id) {
+				t.Errorf("glob %q differs from regexp for %q", pattern, id)
+			}
 		}
 	}
 }

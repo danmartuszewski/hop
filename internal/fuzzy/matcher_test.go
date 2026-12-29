@@ -1,6 +1,8 @@
 package fuzzy
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/danmartuszewski/hop/internal/config"
@@ -250,4 +252,94 @@ func TestContainsIgnoreCase(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFindExactOrMatches(t *testing.T) {
+	conns := []config.Connection{
+		{ID: "WEB"}, {ID: "web"}, {ID: "web-prod"},
+		{ID: "web-prod-1"}, {ID: "Web Prod"}, {ID: "WÉB"},
+	}
+	for _, query := range []string{" web-prod\t", "wéb", "web", "web prod", "web-", "absent", "", "  "} {
+		full := FindMatches(query, conns)
+		got := FindExactOrMatches(query, conns)
+		if query == " web-prod\t" || query == "wéb" {
+			if len(got) != 1 || got[0].Score != 1000 || got[0] != full[0] {
+				t.Errorf("expected unique exact match for %q, got %v", query, got)
+			}
+		} else if !slices.Equal(got, full) {
+			t.Errorf("matches for %q differ: got %v, want %v", query, got, full)
+		}
+
+		var best *config.Connection
+		if len(full) > 0 {
+			best = full[0].Connection
+		}
+		if FindBestMatch(query, conns) != best {
+			t.Errorf("best match for %q differs from full search", query)
+		}
+	}
+}
+
+func TestFindMatchesScorePriority(t *testing.T) {
+	conns := []config.Connection{
+		{ID: "web", Tags: []string{"web"}},
+		{ID: "WEB1", Tags: []string{"web"}},
+		{ID: "team-web", Tags: []string{"web"}},
+		{ID: "back", Tags: []string{"website", "WEB"}, Host: "web"},
+		{ID: "w-e-b", Project: "web", Host: "web"},
+		{ID: "api", Tags: []string{"website"}, Project: "web", Host: "WEB"},
+		{ID: "foo", Tags: []string{"website"}, Env: "WEB"},
+		{ID: "bar", Tags: []string{"Website"}},
+	}
+	got := FindMatches("web", conns)
+	want := []int{1000, 196, 92, 80, 45, 40, 35, 30}
+	if len(got) != len(want) {
+		t.Fatalf("got %d matches, want %d", len(got), len(want))
+	}
+	for i, score := range want {
+		if got[i].Connection != &conns[i] || got[i].Score != score {
+			t.Errorf("match %d: got %s (%d), want %s (%d)", i, got[i].Connection.ID, got[i].Score, conns[i].ID, score)
+		}
+	}
+}
+
+func TestMatchGroupPreservesMemberOrder(t *testing.T) {
+	cfg := &config.Config{
+		Connections: []config.Connection{{ID: "b"}, {ID: "a"}, {ID: "c"}},
+		Groups: map[string][]string{
+			"all": {"c", "a", "missing", "b", "c", "a", "b", "c", "a", "b"},
+		},
+	}
+	got := MatchGroup("all", cfg)
+	var ids []string
+	for _, conn := range got {
+		ids = append(ids, conn.ID)
+	}
+	if !slices.Equal(ids, []string{"c", "a", "b", "c", "a", "b", "c", "a", "b"}) {
+		t.Errorf("unexpected group order %v", ids)
+	}
+}
+
+func FuzzCaseMatching(f *testing.F) {
+	f.Add("Staging-Web", "WEB")
+	f.Add("AZİ", "zi")
+	f.Add("Σ", "ς")
+	f.Add("Ⱥx", "ⱥ")
+	f.Add("\xffxx", "\ufffd")
+	f.Add("Łódź", "ŁÓ")
+	f.Add(strings.Repeat("Aa", 100), "aaB")
+	f.Add("", "")
+	f.Fuzz(func(t *testing.T, text, query string) {
+		lowerText, lowerQuery := strings.ToLower(text), strings.ToLower(query)
+		prefix, exact := matchPrefixLower(text, lowerQuery)
+		if prefix != strings.HasPrefix(lowerText, lowerQuery) || exact != (lowerText == lowerQuery) {
+			t.Fatalf("prefix or exact mismatch for %q and %q", text, query)
+		}
+		if ContainsIgnoreCase(text, query) != strings.Contains(lowerText, lowerQuery) {
+			t.Fatalf("substring mismatch for %q and %q", text, query)
+		}
+		if HasTag(&config.Connection{Tags: []string{text}}, query) != (lowerText == lowerQuery) {
+			t.Fatalf("tag mismatch for %q and %q", text, query)
+		}
+	})
 }
