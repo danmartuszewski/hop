@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"bufio"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -123,6 +125,7 @@ func resolveConnections(cfg *config.Config, queries []string, tag string) ([]con
 		// First, try to match as a group
 		groupMatches := fuzzy.MatchGroup(query, cfg)
 		if len(groupMatches) > 0 {
+			connections = slices.Grow(connections, len(groupMatches))
 			for _, conn := range groupMatches {
 				if !seen[conn.ID] {
 					seen[conn.ID] = true
@@ -133,32 +136,20 @@ func resolveConnections(cfg *config.Config, queries []string, tag string) ([]con
 		}
 
 		// Then try fuzzy matching individual connections
-		matches := fuzzy.FindMatches(query, cfg.Connections)
+		matches := fuzzy.FindExactOrMatches(query, cfg.Connections)
 		if len(matches) == 0 {
 			return nil, fmt.Errorf("no connections matching '%s'", query)
 		}
 
-		// If exact match (score 1000), use only that one
+		// A score of 1000 takes priority even for ambiguous case variants.
 		if matches[0].Score == 1000 {
-			conn := matches[0].Connection
-			if !seen[conn.ID] {
-				seen[conn.ID] = true
-				connections = append(connections, *conn)
-			}
-		} else if len(matches) == 1 {
-			// Single match
-			conn := matches[0].Connection
-			if !seen[conn.ID] {
-				seen[conn.ID] = true
-				connections = append(connections, *conn)
-			}
-		} else {
-			// Multiple fuzzy matches - add all of them
-			for _, m := range matches {
-				if !seen[m.Connection.ID] {
-					seen[m.Connection.ID] = true
-					connections = append(connections, *m.Connection)
-				}
+			matches = matches[:1]
+		}
+		connections = slices.Grow(connections, len(matches))
+		for _, m := range matches {
+			if !seen[m.Connection.ID] {
+				seen[m.Connection.ID] = true
+				connections = append(connections, *m.Connection)
 			}
 		}
 	}
@@ -173,35 +164,18 @@ func resolveConnections(cfg *config.Config, queries []string, tag string) ([]con
 
 // filterByTag filters connections that have the specified tag.
 func filterByTag(connections []config.Connection, tag string) []config.Connection {
-	tagLower := strings.ToLower(tag)
-	var filtered []config.Connection
-
-	for _, conn := range connections {
-		for _, t := range conn.Tags {
-			if strings.ToLower(t) == tagLower {
-				filtered = append(filtered, conn)
-				break
-			}
-		}
-	}
-
-	return filtered
+	return fuzzy.MatchByTag(tag, connections)
 }
 
 func printDryRun(connections []config.Connection, terminal ssh.TerminalType, remoteCmd string) error {
-	fmt.Printf("Would open %d tab(s) in %s:\n\n", len(connections), terminal)
-
-	for _, conn := range connections {
-		opts := &ssh.ConnectOptions{
-			ForceTTY: openForceTTY || remoteCmd != "",
-			Command:  remoteCmd,
-		}
-		cmdStr := ssh.BuildCommandString(&conn, opts)
-		fmt.Printf("  %s (%s)\n", conn.ID, conn.Host)
-		fmt.Printf("    %s\n\n", cmdStr)
+	out := bufio.NewWriter(os.Stdout)
+	fmt.Fprintf(out, "Would open %d tab(s) in %s:\n\n", len(connections), terminal)
+	opts := &ssh.ConnectOptions{ForceTTY: openForceTTY || remoteCmd != "", Command: remoteCmd}
+	for i := range connections {
+		conn := &connections[i]
+		fmt.Fprintf(out, "  %s (%s)\n    %s\n\n", conn.ID, conn.Host, ssh.BuildCommandString(conn, opts))
 	}
-
-	return nil
+	return out.Flush()
 }
 
 func openTabs(connections []config.Connection, terminal ssh.TerminalType, remoteCmd string) error {

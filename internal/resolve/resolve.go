@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/danmartuszewski/hop/internal/config"
 	"github.com/danmartuszewski/hop/internal/fuzzy"
@@ -44,48 +45,56 @@ type ResolveResult struct {
 // ResolveTarget resolves a target string to connections, returning
 // both the matched connections and the method used.
 func ResolveTarget(target string, cfg *config.Config) (*ResolveResult, error) {
-	// 1. Named group
-	if cfg.Groups != nil {
-		if members, ok := cfg.Groups[target]; ok {
-			var connections []config.Connection
-			for _, id := range members {
-				if conn := fuzzy.FindByID(id, cfg.Connections); conn != nil {
-					connections = append(connections, *conn)
-				}
-			}
-			return &ResolveResult{Connections: connections, Method: MatchNamedGroup}, nil
-		}
+	// Named groups take precedence even when no members resolve.
+	matches := fuzzy.MatchGroup(target, cfg)
+	if _, ok := cfg.Groups[target]; ok {
+		return &ResolveResult{Connections: matches, Method: MatchNamedGroup}, nil
 	}
 
-	// 2. Project-env pattern
-	matches := fuzzy.MatchGroup(target, cfg)
+	// Project-env pattern
 	if len(matches) > 0 {
 		return &ResolveResult{Connections: matches, Method: MatchProjectEnv}, nil
 	}
 
-	// 3. Glob pattern
-	if strings.Contains(target, "*") || strings.Contains(target, "?") {
-		pattern := globToRegex(target)
-		re, err := regexp.Compile(pattern)
+	// Glob pattern
+	if strings.ContainsAny(target, "*?") {
+		match, err := globMatcher(target)
 		if err != nil {
 			return nil, fmt.Errorf("invalid pattern '%s': %w", target, err)
 		}
 
-		var connections []config.Connection
-		for _, conn := range cfg.Connections {
-			if re.MatchString(conn.ID) {
-				connections = append(connections, conn)
-			}
-		}
+		connections := fuzzy.FilterConnections(cfg.Connections, func(conn *config.Connection) bool {
+			return match(conn.ID)
+		})
 		return &ResolveResult{Connections: connections, Method: MatchGlob}, nil
 	}
 
-	// 4. Fuzzy match
+	// Fuzzy match
 	if conn := fuzzy.FindBestMatch(target, cfg.Connections); conn != nil {
 		return &ResolveResult{Connections: []config.Connection{*conn}, Method: MatchFuzzy}, nil
 	}
 
 	return &ResolveResult{Method: MatchNone}, nil
+}
+
+// globMatcher handles a single '*' without compiling or running a regexp.
+func globMatcher(glob string) (func(string) bool, error) {
+	before, after, star := strings.Cut(glob, "*")
+	// Keep regexp's handling of invalid UTF-8 and Unicode replacement runes.
+	if star && !strings.Contains(after, "*") && !strings.Contains(glob, "?") && !strings.ContainsRune(glob, utf8.RuneError) {
+		return func(id string) bool {
+			if len(id) < len(before)+len(after) || !strings.HasPrefix(id, before) || !strings.HasSuffix(id, after) {
+				return false
+			}
+			// Like regexp's .*, the wildcard cannot span a newline.
+			return !strings.Contains(id[len(before):len(id)-len(after)], "\n")
+		}, nil
+	}
+	re, err := regexp.Compile(globToRegex(glob))
+	if err != nil {
+		return nil, err
+	}
+	return re.MatchString, nil
 }
 
 // globToRegex converts a simple glob pattern to a regex pattern.

@@ -80,7 +80,7 @@ func runQuickConnect(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	matches := fuzzy.FindMatches(query, cfg.Connections)
+	matches := fuzzy.FindExactOrMatches(query, cfg.Connections)
 	if len(matches) == 0 {
 		return fmt.Errorf("no connections matching '%s'", query)
 	}
