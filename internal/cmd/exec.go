@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"strings"
@@ -100,11 +101,13 @@ func runExec(cmd *cobra.Command, args []string) error {
 	// Handle dry-run
 	if execDryRun {
 		fmt.Fprintf(os.Stderr, "Would execute on %d server(s):\n\n", len(connections))
-		for _, conn := range connections {
-			opts := &ssh.ConnectOptions{Command: command}
-			fmt.Printf("  %s: %s\n", conn.ID, ssh.BuildCommandString(&conn, opts))
+		out := bufio.NewWriter(os.Stdout)
+		opts := &ssh.ConnectOptions{Command: command}
+		for i := range connections {
+			conn := &connections[i]
+			fmt.Fprintf(out, "  %s: %s\n", conn.ID, ssh.BuildCommandString(conn, opts))
 		}
-		return nil
+		return out.Flush()
 	}
 
 	// Print header
@@ -128,12 +131,14 @@ func runExec(cmd *cobra.Command, args []string) error {
 
 	// Output results
 	if !execStream {
-		fmt.Print(ssh.FormatGroupedOutput(results))
+		if err := ssh.WriteGroupedOutput(os.Stdout, results); err != nil {
+			return err
+		}
 	}
 
 	// Print summary
+	errCount := ssh.CountErrors(results)
 	if !quiet {
-		errCount := ssh.CountErrors(results)
 		if errCount > 0 {
 			fmt.Fprintf(os.Stderr, "\n%d of %d server(s) failed\n", errCount, len(results))
 		} else {
@@ -142,8 +147,8 @@ func runExec(cmd *cobra.Command, args []string) error {
 	}
 
 	// Return error if any failed
-	if ssh.HasErrors(results) {
-		return fmt.Errorf("command failed on %d server(s)", ssh.CountErrors(results))
+	if errCount > 0 {
+		return fmt.Errorf("command failed on %d server(s)", errCount)
 	}
 
 	return nil

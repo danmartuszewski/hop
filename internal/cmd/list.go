@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
-	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -41,11 +43,7 @@ func runList(cmd *cobra.Command, args []string) error {
 		return printJSON(cfg.Connections)
 	}
 
-	if listFlat {
-		return printFlat(cfg.Connections)
-	}
-
-	return printGrouped(cfg.Connections)
+	return writeConnectionTable(os.Stdout, cfg.Connections, !listFlat)
 }
 
 func printJSON(connections []config.Connection) error {
@@ -54,117 +52,71 @@ func printJSON(connections []config.Connection) error {
 	return enc.Encode(connections)
 }
 
-func printFlat(connections []config.Connection) error {
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(w, "ID\tHOST\tPORT\tTAGS\n")
-	for _, conn := range connections {
-		host := conn.Host
-		if user := conn.EffectiveUser(); user != "" {
-			host = user + "@" + conn.Host
+// Buffer the tabwriter's many small column and padding writes before sending
+// them to the terminal. Reuse a single row across the entire table.
+func writeConnectionTable(out io.Writer, connections []config.Connection, grouped bool) error {
+	buf := bufio.NewWriter(out)
+	w := tabwriter.NewWriter(buf, 0, 0, 2, ' ', 0)
+	const header = "ID\tHOST\tPORT\tTAGS\n"
+	row := make([]byte, 0, 128)
+	if !grouped {
+		fmt.Fprint(w, header)
+		for i := range connections {
+			row = appendConnectionRow(row[:0], connections[i].ID, &connections[i])
+			w.Write(row)
 		}
-		tags := strings.Join(conn.Tags, ", ")
-		fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", conn.ID, host, conn.Port, tags)
-	}
-	return w.Flush()
-}
-
-func printGrouped(connections []config.Connection) error {
-	groups := groupConnections(connections)
-	projectOrder := sortedKeys(groups)
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-
-	for i, project := range projectOrder {
-		envs := groups[project]
-		envOrder := sortedKeys(envs)
-
-		if project == "" {
-			fmt.Fprintf(w, "ID\tHOST\tPORT\tTAGS\n")
-			for _, env := range envOrder {
-				for _, conn := range envs[env] {
-					printConnection(w, conn)
+	} else {
+		var project, env, prefix string
+		for i, conn := range config.GroupedConnections(connections) {
+			if i == 0 || conn.Project != project {
+				project, env, prefix = conn.Project, "", ""
+				if project != "" {
+					if i > 0 {
+						fmt.Fprintln(w)
+					}
+					fmt.Fprintf(w, "%s\t\t\t\n", project)
+					prefix = "  "
 				}
+				fmt.Fprint(w, header)
 			}
-			continue
-		}
-
-		if i > 0 {
-			fmt.Fprintln(w)
-		}
-		fmt.Fprintf(w, "%s\t\t\t\n", project)
-		fmt.Fprintf(w, "ID\tHOST\tPORT\tTAGS\n")
-		for _, env := range envOrder {
-			conns := envs[env]
-			if env != "" {
+			if project != "" && conn.Env != env {
+				env = conn.Env
 				fmt.Fprintf(w, "  [%s]\t\t\t\n", env)
+				prefix = "    "
 			}
-			for _, conn := range conns {
-				prefix := "  "
-				if env != "" {
-					prefix = "    "
-				}
-				printConnectionWithPrefix(w, conn, prefix)
+			name := conn.ID
+			if project != "" {
+				name = strings.TrimPrefix(name, project+"-")
 			}
+			if conn.Env != "" {
+				name = strings.TrimPrefix(name, conn.Env+"-")
+			}
+			row = appendConnectionRow(append(row[:0], prefix...), name, conn)
+			w.Write(row)
 		}
 	}
-
-	return w.Flush()
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return buf.Flush()
 }
 
-func printConnection(w *tabwriter.Writer, conn config.Connection) {
-	printConnectionWithPrefix(w, conn, "")
-}
-
-func printConnectionWithPrefix(w *tabwriter.Writer, conn config.Connection, prefix string) {
-	name := conn.ID
-	if conn.Project != "" {
-		name = strings.TrimPrefix(name, conn.Project+"-")
-	}
-	if conn.Env != "" {
-		name = strings.TrimPrefix(name, conn.Env+"-")
-	}
-
-	host := conn.Host
+func appendConnectionRow(row []byte, name string, conn *config.Connection) []byte {
+	row = append(row, name...)
+	row = append(row, '\t')
 	if user := conn.EffectiveUser(); user != "" {
-		host = user + "@" + conn.Host
+		row = append(row, user...)
+		row = append(row, '@')
 	}
-	tags := strings.Join(conn.Tags, ", ")
-	fmt.Fprintf(w, "%s%s\t%s\t%d\t%s\n", prefix, name, host, conn.Port, tags)
-}
-
-func groupConnections(connections []config.Connection) map[string]map[string][]config.Connection {
-	groups := make(map[string]map[string][]config.Connection)
-
-	for _, conn := range connections {
-		project := conn.Project
-		env := conn.Env
-
-		if groups[project] == nil {
-			groups[project] = make(map[string][]config.Connection)
+	row = append(row, conn.Host...)
+	row = append(row, '\t')
+	row = strconv.AppendInt(row, int64(conn.Port), 10)
+	row = append(row, '\t')
+	for i, tag := range conn.Tags {
+		if i > 0 {
+			row = append(row, ", "...)
 		}
-		groups[project][env] = append(groups[project][env], conn)
+		row = append(row, tag...)
 	}
-
-	return groups
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	emptyIdx := -1
-	for i, k := range keys {
-		if k == "" {
-			emptyIdx = i
-			break
-		}
-	}
-	if emptyIdx > 0 {
-		keys = append(keys[emptyIdx:emptyIdx+1], append(keys[:emptyIdx], keys[emptyIdx+1:]...)...)
-	}
-
-	return keys
+	return append(row, '\n')
 }

@@ -2,6 +2,8 @@ package ssh
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -51,11 +53,7 @@ func TestPrefixWriter(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			pw := &prefixWriter{
-				prefix:      tt.prefix,
-				writer:      &buf,
-				atLineStart: true,
-			}
+			pw := newPrefixWriter(tt.prefix, &buf)
 
 			_, err := pw.Write([]byte(tt.input))
 			if err != nil {
@@ -71,11 +69,7 @@ func TestPrefixWriter(t *testing.T) {
 
 func TestPrefixWriterMultipleWrites(t *testing.T) {
 	var buf bytes.Buffer
-	pw := &prefixWriter{
-		prefix:      "[host] ",
-		writer:      &buf,
-		atLineStart: true,
-	}
+	pw := newPrefixWriter("[host] ", &buf)
 
 	// Write partial line
 	pw.Write([]byte("hello "))
@@ -104,7 +98,11 @@ func TestFormatGroupedOutput(t *testing.T) {
 		},
 	}
 
-	output := FormatGroupedOutput(results)
+	var out strings.Builder
+	if err := WriteGroupedOutput(&out, results); err != nil {
+		t.Fatal(err)
+	}
+	output := out.String()
 
 	if !strings.Contains(output, "═══ server1 ═══") {
 		t.Error("expected server1 header in output")
@@ -130,7 +128,11 @@ func TestFormatGroupedOutputWithErrors(t *testing.T) {
 		},
 	}
 
-	output := FormatGroupedOutput(results)
+	var out strings.Builder
+	if err := WriteGroupedOutput(&out, results); err != nil {
+		t.Fatal(err)
+	}
+	output := out.String()
 
 	if !strings.Contains(output, "═══ server1 ═══") {
 		t.Error("expected server1 header in output")
@@ -220,4 +222,52 @@ type mockError struct {
 
 func (e *mockError) Error() string {
 	return e.msg
+}
+
+func TestExecuteContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	connections := []config.Connection{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+	results := ExecuteContext(ctx, connections, &ExecOptions{Parallel: 2})
+	for i, c := range connections {
+		r := results[i]
+		if r.Connection == nil || r.Connection.ID != c.ID || r.Error != context.Canceled || r.ExitCode != -1 {
+			t.Errorf("unexpected canceled result %d: %+v", i, r)
+		}
+	}
+}
+
+func TestExecuteContextFailFastAndOrdering(t *testing.T) {
+	fakeSSH(t)
+	connections := []config.Connection{{ID: "a", Host: "a.example.com"}, {ID: "b", Host: "b.example.com"}, {ID: "c", Host: "c.example.com"}}
+	for _, parallel := range []int{1, 2, 100} {
+		failFast := parallel == 1
+		results := Execute(connections, &ExecOptions{Parallel: parallel, FailFast: failFast})
+		for i, c := range connections {
+			r := results[i]
+			if r.Connection == nil || r.Connection.ID != c.ID {
+				t.Fatalf("result out of order: %+v", r)
+			}
+			if i > 0 && failFast {
+				if r.Error != errFailFast || r.ExitCode != -1 || r.Stdout != "" {
+					t.Errorf("host was not skipped: %+v", r)
+				}
+			} else if r.ExitCode != 7 || r.Stdout != "first\nsecond\n" {
+				t.Errorf("unexpected result: %+v", r)
+			}
+		}
+	}
+}
+
+func TestStreamAndGroupedOutputErrors(t *testing.T) {
+	r, w := io.Pipe()
+	r.Close()
+	defer w.Close()
+	if _, err := newPrefixWriter("prefix", w).Write([]byte("test")); err != io.ErrClosedPipe {
+		t.Fatalf("stream error: %v", err)
+	}
+	results := []ExecResult{{Connection: &config.Connection{ID: "web"}, Stdout: "output"}}
+	if err := WriteGroupedOutput(w, results); err != io.ErrClosedPipe {
+		t.Fatalf("grouped output error: %v", err)
+	}
 }
