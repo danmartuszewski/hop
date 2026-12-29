@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.9.3](https://github.com/danmartuszewski/hop/compare/v1.9.2...v1.9.3) (2026-12-29)
+
+
+### Performance Improvements
+
+* Accelerated connection searches and target resolution ([75c5487](https://github.com/danmartuszewski/hop/commit/75c548755e8bb6a665782dd7d546d0ea2daa41b5))
+* Kept the dashboard responsive with large connection lists ([4ce3228](https://github.com/danmartuszewski/hop/commit/4ce3228b6d2c0c037b5fade052246c2ef5370196))
+* Reduced configuration and history overhead for MCP requests ([0f9540f](https://github.com/danmartuszewski/hop/commit/0f9540f20457f502ab5e66774bf5af59abf67413))
+* Reduced SSH scheduling and terminal output overhead ([aa34920](https://github.com/danmartuszewski/hop/commit/aa3492076747bbb07efc8ee773957bf13b968985))
+
 ## [1.9.2](https://github.com/danmartuszewski/hop/compare/v1.9.1...v1.9.2) (2026-10-12)
 
 
