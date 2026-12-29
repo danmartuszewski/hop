@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -62,6 +65,10 @@ func DefaultConfigPath() string {
 }
 
 func Load(path string) (*Config, error) {
+	return loadConfig(path, nil)
+}
+
+func loadConfig(path string, cache *snapshot[Config]) (*Config, error) {
 	if path == "" {
 		path = DefaultConfigPath()
 	}
@@ -81,6 +88,10 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
+	return cache.decode(data, parseConfig)
+}
+
+func parseConfig(data []byte) (*Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
@@ -192,10 +203,17 @@ func (c *Config) SuggestDuplicateID(sourceID string) string {
 	if c.FindConnection(base) == nil {
 		return base
 	}
+	prefix := base + "-"
+	suffixes := make(map[string]bool)
+	for i := range c.Connections {
+		if suffix, ok := strings.CutPrefix(c.Connections[i].ID, prefix); ok {
+			suffixes[suffix] = true
+		}
+	}
 	for n := 2; ; n++ {
-		candidate := fmt.Sprintf("%s-%d", base, n)
-		if c.FindConnection(candidate) == nil {
-			return candidate
+		suffix := strconv.Itoa(n)
+		if !suffixes[suffix] {
+			return prefix + suffix
 		}
 	}
 }
@@ -204,9 +222,12 @@ func (c *Config) UpdateConnection(id string, conn Connection) bool {
 	if conn.ID != id && c.FindConnection(conn.ID) != nil {
 		return false
 	}
-	for i, existing := range c.Connections {
-		if existing.ID == id {
+	for i := range c.Connections {
+		if c.Connections[i].ID == id {
 			c.Connections[i] = conn
+			if conn.ID == id {
+				return true
+			}
 			for _, members := range c.Groups {
 				for j, member := range members {
 					if member == id {
@@ -221,17 +242,11 @@ func (c *Config) UpdateConnection(id string, conn Connection) bool {
 }
 
 func (c *Config) DeleteConnection(id string) bool {
-	for i, conn := range c.Connections {
-		if conn.ID == id {
-			c.Connections = append(c.Connections[:i], c.Connections[i+1:]...)
+	for i := range c.Connections {
+		if c.Connections[i].ID == id {
+			c.Connections = slices.Delete(c.Connections, i, i+1)
 			for name, members := range c.Groups {
-				remaining := make([]string, 0, len(members))
-				for _, member := range members {
-					if member != id {
-						remaining = append(remaining, member)
-					}
-				}
-				c.Groups[name] = remaining
+				c.Groups[name] = slices.DeleteFunc(members, func(member string) bool { return member == id })
 			}
 			return true
 		}
@@ -240,10 +255,26 @@ func (c *Config) DeleteConnection(id string) bool {
 }
 
 func (c *Config) FindConnection(id string) *Connection {
-	for i, conn := range c.Connections {
-		if conn.ID == id {
+	for i := range c.Connections {
+		if c.Connections[i].ID == id {
 			return &c.Connections[i]
 		}
 	}
 	return nil
+}
+
+// GroupedConnections returns references in project and environment order.
+// Empty names come first, and ties retain their original config order.
+func GroupedConnections(connections []Connection) []*Connection {
+	grouped := make([]*Connection, len(connections))
+	for i := range connections {
+		grouped[i] = &connections[i]
+	}
+	slices.SortStableFunc(grouped, func(a, b *Connection) int {
+		if a.Project != b.Project {
+			return strings.Compare(a.Project, b.Project)
+		}
+		return strings.Compare(a.Env, b.Env)
+	})
+	return grouped
 }

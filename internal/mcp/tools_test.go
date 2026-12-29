@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gopkg.in/yaml.v3"
@@ -311,21 +312,40 @@ func TestListGroups_Empty(t *testing.T) {
 	}
 }
 
-func TestGetHistory_ReturnsValidJSON(t *testing.T) {
-	result, _, err := (&configLoader{}).handleGetHistory(context.Background(), nil, GetHistoryInput{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestGetHistory(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	loader := &configLoader{}
+	get := func(order string) string {
+		t.Helper()
+		result, _, err := loader.handleGetHistory(t.Context(), nil, GetHistoryInput{Limit: 1, SortBy: order})
+		if err != nil || result.IsError {
+			t.Fatalf("history: %v, %v", result, err)
+		}
+		return result.Content[0].(*mcp.TextContent).Text
 	}
-	if result.IsError {
-		t.Fatal("unexpected tool error")
+	if got := get(""); got != "[]" {
+		t.Fatalf("empty history: %q", got)
 	}
-
-	var items []json.RawMessage
-	text := result.Content[0].(*mcp.TextContent).Text
-	if err := json.Unmarshal([]byte(text), &items); err != nil {
-		t.Fatalf("unmarshal result: %v", err)
+	h := &config.History{Entries: []config.HistoryEntry{
+		{ID: "old", LastUsed: time.Unix(1, 0).UTC(), UseCount: 12},
+		{ID: "new", LastUsed: time.Unix(2, 0).UTC(), UseCount: 3},
+	}}
+	if err := h.Save(); err != nil {
+		t.Fatal(err)
 	}
-	// Just verify it returns valid JSON array (may or may not have entries depending on system state)
+	for order, want := range map[string]config.HistoryEntry{"frequent": h.Entries[0], "recent": h.Entries[1]} {
+		var items []struct {
+			ID       string    `json:"id"`
+			LastUsed time.Time `json:"last_used"`
+			UseCount int       `json:"use_count"`
+		}
+		if err := json.Unmarshal([]byte(get(order)), &items); err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 1 || items[0].ID != want.ID || !items[0].LastUsed.Equal(want.LastUsed) || items[0].UseCount != want.UseCount {
+			t.Errorf("%s history: got %v, want %v", order, items, want)
+		}
+	}
 }
 
 func TestBuildSSHCommand(t *testing.T) {
@@ -498,7 +518,7 @@ func TestConfigResource(t *testing.T) {
 	type configSummary struct {
 		Version         int      `json:"version"`
 		ConnectionCount int      `json:"connection_count"`
-		GroupCount       int      `json:"group_count"`
+		GroupCount      int      `json:"group_count"`
 		Projects        []string `json:"projects"`
 		Environments    []string `json:"environments"`
 	}
@@ -528,7 +548,7 @@ func TestConfigResource_Empty(t *testing.T) {
 
 	type configSummary struct {
 		ConnectionCount int `json:"connection_count"`
-		GroupCount       int `json:"group_count"`
+		GroupCount      int `json:"group_count"`
 	}
 	var summary configSummary
 	if err := json.Unmarshal([]byte(result.Contents[0].Text), &summary); err != nil {

@@ -59,18 +59,18 @@ func (c *Config) Validate() error {
 		})
 	}
 
-	seenIDs := make(map[string]bool)
-	for i, conn := range c.Connections {
-		prefix := fmt.Sprintf("connections[%d]", i)
+	seenIDs := make(map[string]bool, len(c.Connections))
+	for i := range c.Connections {
+		conn := &c.Connections[i]
 
 		if conn.ID == "" {
 			errs = append(errs, ValidationError{
-				Field:   prefix + ".id",
+				Field:   fmt.Sprintf("connections[%d].id", i),
 				Message: "is required",
 			})
 		} else if seenIDs[conn.ID] {
 			errs = append(errs, ValidationError{
-				Field:   prefix + ".id",
+				Field:   fmt.Sprintf("connections[%d].id", i),
 				Message: fmt.Sprintf("duplicate id '%s'", conn.ID),
 			})
 		} else {
@@ -79,12 +79,13 @@ func (c *Config) Validate() error {
 
 		if conn.Host == "" {
 			errs = append(errs, ValidationError{
-				Field:   prefix + ".host",
+				Field:   fmt.Sprintf("connections[%d].host", i),
 				Message: "is required",
 			})
 		}
 
 		if err := conn.CheckSafety(); err != nil {
+			prefix := fmt.Sprintf("connections[%d]", i)
 			if ve, ok := err.(ValidationError); ok {
 				ve.Field = prefix + "." + ve.Field
 				errs = append(errs, ve)

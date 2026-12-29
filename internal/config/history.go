@@ -1,8 +1,10 @@
 package config
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -16,9 +18,9 @@ type History struct {
 
 // HistoryEntry represents a single connection usage record
 type HistoryEntry struct {
-	ID        string    `yaml:"id"`
-	LastUsed  time.Time `yaml:"last_used"`
-	UseCount  int       `yaml:"use_count"`
+	ID       string    `yaml:"id" json:"id"`
+	LastUsed time.Time `yaml:"last_used" json:"last_used"`
+	UseCount int       `yaml:"use_count" json:"use_count"`
 }
 
 // DefaultHistoryPath returns the default path for the history file
@@ -37,6 +39,10 @@ func LoadHistory() (*History, error) {
 
 // LoadHistoryFromPath loads history from a specific path
 func LoadHistoryFromPath(path string) (*History, error) {
+	return loadHistory(path, nil)
+}
+
+func loadHistory(path string, cache *snapshot[History]) (*History, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -45,6 +51,10 @@ func LoadHistoryFromPath(path string) (*History, error) {
 		return nil, err
 	}
 
+	return cache.decode(data, parseHistory)
+}
+
+func parseHistory(data []byte) (*History, error) {
 	var history History
 	if err := yaml.Unmarshal(data, &history); err != nil {
 		return nil, err
@@ -89,41 +99,72 @@ func (h *History) RecordUsage(id string) {
 
 	// New entry
 	h.Entries = append(h.Entries, HistoryEntry{
-		ID:        id,
-		LastUsed:  now,
-		UseCount:  1,
+		ID:       id,
+		LastUsed: now,
+		UseCount: 1,
 	})
 }
 
-// GetRecent returns the most recently used connection IDs
+// RecentEntries returns the most recently used connections first.
+func (h *History) RecentEntries(limit int) []HistoryEntry {
+	return h.top(limit, func(a, b HistoryEntry) int {
+		return b.LastUsed.Compare(a.LastUsed)
+	})
+}
+
+// FrequentEntries returns the most frequently used connections first.
+func (h *History) FrequentEntries(limit int) []HistoryEntry {
+	return h.top(limit, func(a, b HistoryEntry) int {
+		return cmp.Compare(b.UseCount, a.UseCount)
+	})
+}
+
+func (h *History) top(limit int, compare func(a, b HistoryEntry) int) []HistoryEntry {
+	limit = min(limit, len(h.Entries))
+	if limit <= 0 {
+		return []HistoryEntry{}
+	}
+
+	// Keep just the requested rows for short lists (MCP asks for ten by
+	// default). For longer lists, sort a copy to bound the cost of shifting.
+	if limit > 32 {
+		entries := slices.Clone(h.Entries)
+		slices.SortStableFunc(entries, compare)
+		return entries[:limit]
+	}
+	entries := make([]HistoryEntry, 0, limit)
+	for _, entry := range h.Entries {
+		if len(entries) == limit && compare(entry, entries[limit-1]) >= 0 {
+			continue
+		}
+		i := sort.Search(len(entries), func(i int) bool {
+			return compare(entry, entries[i]) < 0
+		})
+		if len(entries) < limit {
+			entries = entries[:len(entries)+1]
+		}
+		copy(entries[i+1:], entries[i:])
+		entries[i] = entry
+	}
+	return entries
+}
+
+// GetRecent returns the most recently used connection IDs.
 func (h *History) GetRecent(limit int) []string {
-	// Sort by last used time (most recent first)
-	sorted := make([]HistoryEntry, len(h.Entries))
-	copy(sorted, h.Entries)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].LastUsed.After(sorted[j].LastUsed)
-	})
-
-	result := make([]string, 0, limit)
-	for i := 0; i < len(sorted) && i < limit; i++ {
-		result = append(result, sorted[i].ID)
-	}
-	return result
+	return historyIDs(h.RecentEntries(limit))
 }
 
-// GetMostUsed returns the most frequently used connection IDs
+// GetMostUsed returns the most frequently used connection IDs.
 func (h *History) GetMostUsed(limit int) []string {
-	sorted := make([]HistoryEntry, len(h.Entries))
-	copy(sorted, h.Entries)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].UseCount > sorted[j].UseCount
-	})
+	return historyIDs(h.FrequentEntries(limit))
+}
 
-	result := make([]string, 0, limit)
-	for i := 0; i < len(sorted) && i < limit; i++ {
-		result = append(result, sorted[i].ID)
+func historyIDs(entries []HistoryEntry) []string {
+	ids := make([]string, len(entries))
+	for i := range entries {
+		ids[i] = entries[i].ID
 	}
-	return result
+	return ids
 }
 
 // GetLastUsed returns the last used time for a connection
@@ -150,7 +191,7 @@ func (h *History) GetUseCount(id string) int {
 func (h *History) RemoveEntry(id string) {
 	for i, e := range h.Entries {
 		if e.ID == id {
-			h.Entries = append(h.Entries[:i], h.Entries[i+1:]...)
+			h.Entries = slices.Delete(h.Entries, i, i+1)
 			return
 		}
 	}
